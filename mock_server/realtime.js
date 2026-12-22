@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const OPEN = ['pending', 'accepted', 'completed'];  // listed on the Connect page
 const TALK = ['accepted', 'completed'];             // chat and call allowed
 const MAX_FRAME = 64 * 1024;
+const GRACE_MS = 30000;                             // to reconnect during a call
 
 module.exports = ({ users, verify, send, A, parseBody }) => {
   const chats = new Map();   // bookingId -> [{id, from, clientId, text, at}]
@@ -76,16 +77,40 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
     ws.alive = false; sockets.delete(ws); clearTimeout(ws.authTimer);
     for (const [callId, c] of calls) {
       const wasCallee = c.callee === null && ws.userId === c.calleeId && !socketsOf(c.calleeId).length;
-      if (c.caller === ws || c.callee === ws || wasCallee) endCall(callId, ws, 'disconnected');
+      // A talking call survives a short network drop: audio is phone to phone.
+      if (c.callee && (c.caller === ws || c.callee === ws)) {
+        clearTimeout(c.graceTimer);
+        c.graceTimer = setTimeout(() => endCall(callId, ws, 'disconnected'), GRACE_MS);
+      } else if (c.caller === ws || wasCallee) endCall(callId, ws, 'disconnected');
     }
   };
 
   const endCall = (callId, from, reason) => {
     const c = calls.get(callId); if (!c) return;
     calls.delete(callId);
+    clearTimeout(c.graceTimer);
     const others = c.caller === from ? (c.callee ? [c.callee] : socketsOf(c.calleeId))
       : [c.caller, ...(c.callee ? [] : socketsOf(c.calleeId).filter(s => s !== from))]; // stop other devices ringing
     for (const s of others) push(s, { type: 'call', action: 'end', bookingId: c.bookingId, callId, reason });
+  };
+
+  // After (re)connecting: reattach the call this phone is still in, and close
+  // calls it dropped out of and no longer knows about (app restarted).
+  const resume = (ws, callId) => {
+    for (const [id, c] of calls) {
+      const side = !c.callee ? null
+        : !c.caller.alive && c.caller.userId === ws.userId ? 'caller'
+        : !c.callee.alive && c.callee.userId === ws.userId ? 'callee' : null;
+      if (!side) continue;
+      if (id === callId) {
+        c[side] = ws;
+        if (c.caller.alive && c.callee.alive) clearTimeout(c.graceTimer);
+      } else if (!callId) endCall(id, c[side], 'disconnected');
+    }
+    const c = callId && calls.get(callId);
+    if (callId && (!c || (c.caller !== ws && c.callee !== ws))) {
+      push(ws, { type: 'call', action: 'end', callId, reason: 'ended' });
+    }
   };
 
   const onChat = (ws, user, b, msg) => {
@@ -116,7 +141,10 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
     if (msg.action === 'offer') {
       if (calls.has(callId) || typeof msg.sdp !== 'string') return;
       const busy = id => [...calls.values()].some(c => c.caller.userId === id || c.calleeId === id);
-      if (busy(user.id) || busy(b.peer.id)) return reply('end', { reason: 'busy' });
+      if (busy(user.id) || busy(b.peer.id)) {
+        if (busy(b.peer.id)) for (const s of socketsOf(b.peer.id)) push(s, { type: 'call', action: 'missed', bookingId, callId, peerName: user.name });
+        return reply('end', { reason: 'busy' });
+      }
       const targets = socketsOf(b.peer.id);
       if (!targets.length) return reply('end', { reason: 'unavailable' });
       calls.set(callId, { bookingId, caller: ws, callee: null, calleeId: b.peer.id });
@@ -135,8 +163,12 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
       const to = c.caller === ws ? (c.callee ? [c.callee] : socketsOf(c.calleeId)) : [c.caller];
       const { candidate, sdpMid, sdpMLineIndex } = msg.candidate;
       for (const s of to) push(s, { type: 'call', action: 'ice', bookingId, callId, candidate: { candidate, sdpMid, sdpMLineIndex } });
+    } else if (['hold', 'record', 'record_ack'].includes(msg.action) && c.callee) {
+      push(c.caller === ws ? c.callee : c.caller, { type: 'call', action: msg.action, bookingId, callId,
+        on: msg.on === true, reason: msg.reason === 'phone' ? 'phone' : 'user' });
     } else if (msg.action === 'end') {
-      endCall(callId, c.caller === ws ? ws : (c.callee || ws), ringingCallee ? 'declined' : 'ended');
+      const why = !ringingCallee ? 'ended' : msg.reason === 'busy' ? 'busy' : 'declined';
+      endCall(callId, c.caller === ws ? ws : (c.callee || ws), why);
     }
   };
 
@@ -148,7 +180,10 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
       if (!claims || !byId(claims.sub) || (ws.userId && ws.userId !== claims.sub)) return close(ws, 4001);
       const first = !ws.userId;
       ws.userId = claims.sub; ws.exp = claims.exp; clearTimeout(ws.authTimer);
-      if (first) push(ws, { type: 'ready' });
+      if (first) {
+        push(ws, { type: 'ready' });
+        resume(ws, String(msg.callId || '').slice(0, 64));
+      }
       return;
     }
     if (!ws.userId || ws.exp <= Date.now() / 1000) return close(ws, 4001);

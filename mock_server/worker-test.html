@@ -12,6 +12,7 @@ input,button{font:inherit;padding:8px;margin:3px 0}
 <div id="list"></div>
 <div id="log"></div>
 <div><input id="text" placeholder="Message"> <button id="sendBtn">Send</button></div>
+<div><button id="hold">Hold / resume</button></div>
 <div><button id="call">Call</button> <button id="answer" disabled>Answer</button> <button id="end" disabled>End</button> <span id="state"></span></div>
 <audio id="audio" autoplay></audio>
 <script>
@@ -74,7 +75,7 @@ const flush = () => { outbox.forEach(c => callTx('ice', { candidate: c })); outb
 
 function cleanup(why) {
   if (pc) pc.close(); if (mic) mic.getTracks().forEach(t => t.stop());
-  pc = mic = call = offer = null; queued = []; outbox = null;
+  pc = mic = call = offer = null; held = false; queued = []; outbox = null;
   $('answer').disabled = $('end').disabled = true; state(why);
 }
 
@@ -94,6 +95,14 @@ $('answer').onclick = async () => {
   const a = await pc.createAnswer(); await pc.setLocalDescription(a);
   callTx('answer', { sdp: a.sdp }); flush();
 };
+let held = false;
+$('hold').onclick = () => {
+  if (!call || !mic) return;
+  held = !held;
+  mic.getTracks().forEach(t => { t.enabled = !held; });
+  callTx('hold', { on: held });
+  state(held ? 'on hold' : 'resumed');
+};
 $('end').onclick = () => { if (call) callTx('end'); cleanup('ended'); };
 
 async function onMessage(m) {
@@ -104,6 +113,7 @@ async function onMessage(m) {
     else log('(new message in another booking)');
   }
   if (m.type !== 'call') return;
+  if (m.action === 'missed') return log('Missed call from ' + m.peerName + ' (you were busy)');
   if (m.action === 'offer') {
     if (call) return;
     call = { bookingId: m.bookingId, callId: m.callId }; offer = m.sdp;
@@ -112,6 +122,8 @@ async function onMessage(m) {
   }
   if (!call || m.callId !== call.callId) return;
   if (m.action === 'ringing') state('ringing');
+  if (m.action === 'hold') state(m.on ? 'they put you on hold' : 'resumed');
+  if (m.action === 'record') { state(m.on ? 'THEY ARE RECORDING' : 'recording stopped'); if (m.on) callTx('record_ack'); }
   if (m.action === 'answer') {
     await pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
     for (const c of queued) await pc.addIceCandidate(c);
