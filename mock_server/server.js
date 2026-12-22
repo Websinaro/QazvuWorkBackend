@@ -3,8 +3,10 @@ const https = require('https'), fs = require('fs'), crypto = require('crypto'), 
 const PORT = +process.env.PORT || 8443;
 const ACCESS_TTL = +process.env.ACCESS_TTL_SECONDS || 120;   // short on purpose: exercises refresh
 const REFRESH_TTL = 7 * 24 * 3600;
-const SECRET = crypto.randomBytes(32);
+const SECRET = process.env.JWT_SECRET || crypto.randomBytes(32); // set JWT_SECRET so tokens survive restarts
 const cert = f => fs.readFileSync(path.join(__dirname, 'certs', f));
+const hasCerts = fs.existsSync(path.join(__dirname, 'certs', 'server.pem'));
+// Without certs (e.g. on Render) we serve plain HTTP; the host's proxy provides HTTPS.
 
 const b64 = b => Buffer.from(b).toString('base64url');
 const sign = (claims, ttl) => {
@@ -80,7 +82,7 @@ const parseBody = async req => {
 const authed = req => { const m = /^Bearer (.+)$/.exec(req.headers.authorization || ''); const c = m && verify(m[1]); return c && [...users.values()].find(u => u.id === c.sub); };
 const issue = u => { const refresh = crypto.randomBytes(32).toString('hex'); refreshTokens.set(refresh, { id: u.id, exp: Date.now() + REFRESH_TTL * 1000 });
   return { accessToken: sign({ sub: u.id, name: u.name, role: u.role }, ACCESS_TTL), refreshToken: refresh }; };
-const limited = (req, key) => { const k = `${req.socket.remoteAddress}${key}`, now = Date.now(), a = (attempts.get(k) || []).filter(t => now - t < 60000); a.push(now); attempts.set(k, a); return a.length > 20; };
+const limited = (req, key) => { const k = `${(req.headers['x-forwarded-for'] || req.socket.remoteAddress)}${key}`, now = Date.now(), a = (attempts.get(k) || []).filter(t => now - t < 60000); a.push(now); attempts.set(k, a); return a.length > 20; };
 
 const routes = {
   'POST /auth/login': async (req, res) => {
@@ -120,8 +122,12 @@ const routes = {
   },
 };
 
-https.createServer({ key: cert('server.key'), cert: cert('server.pem'), minVersion: 'TLSv1.2' }, async (req, res) => {
+const handler = async (req, res) => {
   const url = new URL(req.url, 'https://x'); const h = routes[`${req.method} ${url.pathname}`];
   console.log(req.method, url.pathname); // never logs bodies or tokens
   try { h ? await h(req, res, url) : send(res, 404, { message: 'Not found' }); } catch { if (!res.headersSent) send(res, 500, { message: 'Server error' }); }
-}).listen(PORT, '0.0.0.0', () => console.log(`Mock API on https://0.0.0.0:${PORT}  (access token ${ACCESS_TTL}s)\nLogin: test@example.com / Test@1234`));
+};
+const server = hasCerts
+  ? https.createServer({ key: cert('server.key'), cert: cert('server.pem'), minVersion: 'TLSv1.2' }, handler)
+  : require('http').createServer(handler);
+server.listen(PORT, '0.0.0.0', () => console.log(`Mock API on ${hasCerts ? 'https' : 'http'}://0.0.0.0:${PORT}  (access token ${ACCESS_TTL}s)\nLogin: test@example.com / Test@1234`));
