@@ -14,6 +14,8 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
   const sockets = new Set();
   const calls = new Map();   // callId -> {bookingId, caller, callee, calleeId}
 
+  const gate = require('./call-gate')({ activeCalls: () => calls.size }); // off unless TUNE_URL is set
+
   const byId = id => [...users.values()].find(u => u.id === id);
   // The booking as seen by [user], or null if they are not one of its two parties.
   const booking = (user, id) => {
@@ -147,6 +149,8 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
       }
       const targets = socketsOf(b.peer.id);
       if (!targets.length) return reply('end', { reason: 'unavailable' });
+      const allowed = gate.check(msg.ticket, user.id, bookingId);
+      if (!allowed.ok) return reply('end', { reason: 'overloaded', retryAfter: allowed.retryAfter });
       calls.set(callId, { bookingId, caller: ws, callee: null, calleeId: b.peer.id });
       for (const s of targets) push(s, { type: 'call', action: 'offer', bookingId, callId, peerName: user.name, sdp: msg.sdp });
       return reply('ringing');
