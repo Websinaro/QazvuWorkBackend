@@ -1,0 +1,123 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QazvuWork test peer</title>
+<style>
+body{font:15px system-ui;max-width:520px;margin:auto;padding:16px}
+input,button{font:inherit;padding:8px;margin:3px 0}
+#log{border:1px solid #ccc;height:260px;overflow:auto;padding:8px;white-space:pre-wrap}
+</style>
+<h3>Test peer (mock only)</h3>
+<p>Play the other side of a booking while you test the app.</p>
+<div><input id="email" value="worker@example.com"> <input id="pass" type="password" value="Test@1234"> <button id="login">Log in</button></div>
+<div id="list"></div>
+<div id="log"></div>
+<div><input id="text" placeholder="Message"> <button id="sendBtn">Send</button></div>
+<div><button id="call">Call</button> <button id="answer" disabled>Answer</button> <button id="end" disabled>End</button> <span id="state"></span></div>
+<audio id="audio" autoplay></audio>
+<script>
+const $ = id => document.getElementById(id);
+const log = t => { $('log').append(t + '\n'); $('log').scrollTop = 1e9; };
+const state = t => { $('state').textContent = t; };
+let token, ws, current, pc, mic, call, offer, queued = [], outbox = null;
+
+const api = async path => (await fetch(path, { headers: { Authorization: 'Bearer ' + token } })).json();
+const tx = o => ws.send(JSON.stringify(o));
+const callTx = (action, extra) => tx({ type: 'call', action, bookingId: call.bookingId, callId: call.callId, ...extra });
+
+$('login').onclick = async () => {
+  const r = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: $('email').value, password: $('pass').value }) });
+  if (!r.ok) return log('Login failed');
+  const tokens = await r.json(); token = tokens.accessToken;
+  let refresh = tokens.refreshToken;
+  setInterval(async () => {
+    const x = await fetch('/auth/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refreshToken: refresh }) });
+    if (!x.ok) return;
+    const t = await x.json(); token = t.accessToken; refresh = t.refreshToken;
+    if (ws.readyState === 1) tx({ type: 'auth', token });
+  }, 60000);
+  ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws');
+  ws.onopen = () => tx({ type: 'auth', token });
+  ws.onclose = () => log('Socket closed');
+  ws.onmessage = e => onMessage(JSON.parse(e.data));
+  const c = await api('/connections');
+  $('list').replaceChildren(...[...c.current, ...c.previous].filter(x => x.canConnect).map(x => {
+    const b = document.createElement('button');
+    b.textContent = x.name + ' - ' + x.service;
+    b.onclick = () => open(x.bookingId, x.name);
+    return b;
+  }));
+};
+
+async function open(id, name) {
+  current = id; $('log').textContent = ''; log('Booking with ' + name);
+  for (const m of (await api('/connections/' + id + '/messages')).items) log((m.mine ? 'me: ' : 'them: ') + m.text);
+}
+
+$('sendBtn').onclick = () => {
+  if (!current || !$('text').value.trim()) return;
+  tx({ type: 'chat', bookingId: current, clientId: crypto.randomUUID(), text: $('text').value });
+  $('text').value = '';
+};
+
+async function setup() {
+  const cfg = await api('/calls/config');
+  pc = new RTCPeerConnection({ iceServers: cfg.iceServers, iceTransportPolicy: cfg.relayOnly ? 'relay' : 'all' });
+  outbox = [];
+  pc.onicecandidate = e => { if (!e.candidate) return; const c = e.candidate.toJSON(); outbox ? outbox.push(c) : callTx('ice', { candidate: c }); };
+  pc.ontrack = e => { $('audio').srcObject = e.streams[0]; };
+  pc.onconnectionstatechange = () => { if (pc) state(pc.connectionState); };
+  mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  mic.getTracks().forEach(t => pc.addTrack(t, mic));
+}
+const flush = () => { outbox.forEach(c => callTx('ice', { candidate: c })); outbox = null; };
+
+function cleanup(why) {
+  if (pc) pc.close(); if (mic) mic.getTracks().forEach(t => t.stop());
+  pc = mic = call = offer = null; queued = []; outbox = null;
+  $('answer').disabled = $('end').disabled = true; state(why);
+}
+
+$('call').onclick = async () => {
+  if (!current || call) return;
+  call = { bookingId: current, callId: crypto.randomUUID() }; $('end').disabled = false; state('calling');
+  await setup();
+  const o = await pc.createOffer(); await pc.setLocalDescription(o);
+  callTx('offer', { sdp: o.sdp }); flush();
+};
+$('answer').onclick = async () => {
+  $('answer').disabled = true;
+  await setup();
+  await pc.setRemoteDescription({ type: 'offer', sdp: offer });
+  for (const c of queued) await pc.addIceCandidate(c);
+  queued = [];
+  const a = await pc.createAnswer(); await pc.setLocalDescription(a);
+  callTx('answer', { sdp: a.sdp }); flush();
+};
+$('end').onclick = () => { if (call) callTx('end'); cleanup('ended'); };
+
+async function onMessage(m) {
+  if (m.type === 'ready') log('Connected');
+  if (m.type === 'error') log('Error: ' + m.message);
+  if (m.type === 'message') {
+    if (m.bookingId === current) log((m.message.mine ? 'me: ' : 'them: ') + m.message.text);
+    else log('(new message in another booking)');
+  }
+  if (m.type !== 'call') return;
+  if (m.action === 'offer') {
+    if (call) return;
+    call = { bookingId: m.bookingId, callId: m.callId }; offer = m.sdp;
+    $('answer').disabled = $('end').disabled = false; state('incoming call from ' + m.peerName);
+    return;
+  }
+  if (!call || m.callId !== call.callId) return;
+  if (m.action === 'ringing') state('ringing');
+  if (m.action === 'answer') {
+    await pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
+    for (const c of queued) await pc.addIceCandidate(c);
+    queued = [];
+  }
+  if (m.action === 'ice') { pc && pc.remoteDescription ? await pc.addIceCandidate(m.candidate) : queued.push(m.candidate); }
+  if (m.action === 'end') cleanup(m.reason);
+}
+</script>

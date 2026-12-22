@@ -17,3 +17,16 @@ Data resets on restart. Worker distances are computed from the location the app 
 
 Seed logins (password `Test@1234`): customer `test@example.com`, worker `worker@example.com`.
 Profile data (addresses, orders, tickets) is per user and resets on restart.
+
+## Connect page: chat and calls
+Seed accounts (password `Test@1234`): customer `test@example.com`; workers `worker@example.com`
+(current booking), `manu@example.com` (pending), `riyas@example.com`, `suresh@example.com` (previous).
+Chat history and bookings reset on restart. New signups have no bookings yet.
+
+**Playing the other side:** log in as a worker on a second phone, or open
+`https://<server>:8443/worker-test` in a desktop browser (accept the test certificate warning).
+The other side must be online to receive a call.
+
+**Calls across different networks** often need a TURN server. Set `TURN_URL`, `TURN_USER`,
+`TURN_PASS`. With TURN set, calls are relay-only so phones do not see each other's IP
+(`RELAY_ONLY=false` turns that off). Without TURN, peers exchange IP addresses directly.

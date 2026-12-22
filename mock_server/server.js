@@ -40,11 +40,22 @@ cust.tickets.push({ id: uid(), subject: 'Refund for cancelled booking', status: 
 const worker = addUser({ name: 'Anil Kumar', email: 'worker@example.com', phone: '9888800000', role: 'professional', password: 'Test@1234',
   trade: 'Electrician', available: true, rating: 4.9, jobsDone: 128, serviceRadiusKm: 10 });
 const ord = (service, status, d, address, price, extra) => ({ id: uid(), service, status, scheduledAt: day(d), address, price, ...extra });
-cust.orders.push(ord('Plumbing', 'completed', -5, 'Home - MG Road, Kochi', 450, { workerName: 'Riyas K' }),
-  ord('Electrical', 'accepted', 1, 'Home - MG Road, Kochi', 600, { workerName: 'Anil Kumar' }),
-  ord('Painting', 'pending', 4, 'Office - Infopark, Kochi', 3200, { workerName: 'Manu Das' }));
-worker.orders.push(ord('Electrical', 'pending', 2, 'MG Road, Kochi', 600, { customerName: 'Test Customer' }),
-  ord('Fan installation', 'accepted', 1, 'Infopark, Kochi', 350, { customerName: 'Meera S' }),
+// A booking is stored once per side with the same id, so both apps can refer to it.
+const pro = (name, email, phone, trade, rating, jobsDone) => addUser({ name, email, phone, role: 'professional', password: 'Test@1234',
+  trade, available: true, rating, jobsDone, serviceRadiusKm: 10 });
+const riyas = pro('Riyas K', 'riyas@example.com', '9888800001', 'Plumber', 4.8, 96);
+const manu = pro('Manu Das', 'manu@example.com', '9888800002', 'Painter', 4.7, 74);
+const suresh = pro('Suresh P', 'suresh@example.com', '9888800003', 'Carpenter', 4.6, 51);
+const book = (c, w, service, status, d, address, price) => {
+  const id = uid(), o = ord(service, status, d, address, price);
+  c.orders.push({ ...o, id, workerName: w.name, peerId: w.id });
+  w.orders.push({ ...o, id, customerName: c.name, peerId: c.id });
+};
+book(cust, worker, 'Electrical', 'accepted', 1, 'Home - MG Road, Kochi', 600);
+book(cust, manu, 'Painting', 'pending', 4, 'Office - Infopark, Kochi', 3200);
+book(cust, riyas, 'Plumbing', 'completed', -5, 'Home - MG Road, Kochi', 450);
+book(cust, suresh, 'Carpentry', 'completed', -20, 'Home - MG Road, Kochi', 900);
+worker.orders.push(ord('Fan installation', 'accepted', 1, 'Infopark, Kochi', 350, { customerName: 'Meera S' }),
   ord('Wiring check', 'completed', -3, 'Edappally, Kochi', 800, { customerName: 'Joby T' }));
 const refreshTokens = new Map(); // token -> userId (rotating, single use)
 const attempts = new Map();
@@ -149,6 +160,8 @@ const bad = (res, m, code = 422) => send(res, code, { message: m });
 const text = (v, max = 500) => typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : null;
 const addrBody = b => { const o = { label: text(b.label, 30), line1: text(b.line1, 200), city: text(b.city, 60), pincode: /^\d{6}$/.test(b.pincode) ? b.pincode : null };
   return Object.values(o).every(Boolean) ? o : null; };
+const publicOrder = ({ peerId, ...o }) => o;
+const syncPeer = o => { for (const x of users.values()) for (const t of x.orders) if (t.id === o.id) t.status = o.status; };
 const setDefault = (u, id) => u.addresses.forEach(a => { a.isDefault = a.id === id; });
 
 Object.assign(routes, {
@@ -185,7 +198,7 @@ Object.assign(routes, {
     if (u.addresses.length >= 10) return bad(res, 'You can save up to 10 addresses.');
     const a = { id: uid(), ...o, isDefault: u.addresses.length === 0 }; u.addresses.push(a); send(res, 201, a);
   }),
-  'GET /orders': A((req, res, u) => send(res, 200, { items: [...u.orders].sort((a, b) => new Date(b.scheduledAt) - new Date(a.scheduledAt)) })),
+  'GET /orders': A((req, res, u) => send(res, 200, { items: u.orders.map(publicOrder).sort((a, b) => new Date(b.scheduledAt) - new Date(a.scheduledAt)) })),
   'GET /tickets': A((req, res, u) => send(res, 200, { items: u.tickets.map(({ messages, ...t }) => t).reverse() })),
   'POST /tickets': A(async (req, res, u) => {
     const b = await parseBody(req) || {}, subject = text(b.subject, 120), msg = text(b.message, 2000);
@@ -196,8 +209,16 @@ Object.assign(routes, {
   'GET /support': (req, res) => send(res, 200, { phone: '+91 80000 12345', email: 'support@qazvuwork.test', hours: 'Mon-Sat, 9 AM - 8 PM' }),
 });
 
+// ---- connect: bookings contacts, chat, calls ----
+const rt = require('./realtime')({ users, verify, send, A, parseBody });
+routes['GET /connections'] = rt.connections;
+routes['GET /calls/config'] = rt.callConfig;
+const workerPage = fs.readFileSync(path.join(__dirname, 'worker-test.html'));
+routes['GET /worker-test'] = (req, res) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(workerPage); };
+
 // routes with an id in the path: [method, pattern, handler(req,res,user,url,[id])]
 const dyn = [
+  ['GET', /^\/connections\/([\w-]+)\/messages$/, rt.history],
   ['PUT', /^\/addresses\/([\w-]+)$/, async (req, res, u, url, [id]) => {
     const a = u.addresses.find(x => x.id === id); if (!a) return bad(res, 'Not found', 404);
     const b = await parseBody(req) || {}, o = addrBody(b); if (!o) return bad(res, 'Fill in all address fields.');
@@ -210,7 +231,7 @@ const dyn = [
   ['POST', /^\/orders\/([\w-]+)\/cancel$/, (req, res, u, url, [id]) => {
     const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
     if (!['pending', 'accepted'].includes(o.status)) return bad(res, 'This order can no longer be cancelled.', 409);
-    o.status = 'cancelled'; send(res, 200, o);
+    o.status = 'cancelled'; syncPeer(o); send(res, 200, publicOrder(o));
   }],
   ['POST', /^\/orders\/([\w-]+)\/status$/, async (req, res, u, url, [id]) => {
     if (u.role !== 'professional') return bad(res, 'Not allowed', 403);
@@ -218,7 +239,7 @@ const dyn = [
     const to = (await parseBody(req) || {}).status;
     const ok = (o.status === 'pending' && (to === 'accepted' || to === 'declined')) || (o.status === 'accepted' && to === 'completed');
     if (!ok) return bad(res, 'Invalid status change.', 409);
-    o.status = to === 'declined' ? 'cancelled' : to; if (to === 'completed') u.jobsDone++; send(res, 200, o);
+    o.status = to === 'declined' ? 'cancelled' : to; if (to === 'completed') u.jobsDone++; syncPeer(o); send(res, 200, publicOrder(o));
   }],
   ['GET', /^\/tickets\/([\w-]+)$/, (req, res, u, url, [id]) => {
     const t = u.tickets.find(x => x.id === id); t ? send(res, 200, t) : bad(res, 'Not found', 404);
@@ -242,4 +263,5 @@ const handler = async (req, res) => {
 const server = hasCerts
   ? https.createServer({ key: cert('server.key'), cert: cert('server.pem'), minVersion: 'TLSv1.2' }, handler)
   : require('http').createServer(handler);
+server.on('upgrade', rt.upgrade);
 server.listen(PORT, '0.0.0.0', () => console.log(`Mock API on ${hasCerts ? 'https' : 'http'}://0.0.0.0:${PORT}  (access token ${ACCESS_TTL}s)\nLogin: test@example.com / Test@1234`));
