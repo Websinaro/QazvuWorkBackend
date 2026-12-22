@@ -27,8 +27,25 @@ const verify = t => {
 // ---- data ----
 const users = new Map(); // email -> {id,name,email,phone,role,pass}
 const hash = pw => crypto.scryptSync(pw, 'mock-salt', 32).toString('hex');
-const addUser = u => { const x = { id: crypto.randomUUID(), ...u, email: u.email.toLowerCase(), pass: hash(u.password) }; delete x.password; users.set(x.email, x); return x; };
+const addUser = u => { const x = { id: crypto.randomUUID(), addresses: [], orders: [], tickets: [], ...u, email: u.email.toLowerCase(), pass: hash(u.password) }; delete x.password; users.set(x.email, x); return x; };
 addUser({ name: 'Test Customer', email: 'test@example.com', phone: '9999900000', role: 'customer', password: 'Test@1234' });
+const day = d => new Date(Date.now() + d * 86400000).toISOString();
+const uid = () => crypto.randomUUID();
+const cust = users.get('test@example.com');
+cust.addresses.push({ id: uid(), label: 'Home', line1: '12, Lake View Apartments, MG Road', city: 'Kochi', pincode: '682016', isDefault: true },
+  { id: uid(), label: 'Office', line1: '4th Floor, Tech Park, Infopark', city: 'Kochi', pincode: '682042', isDefault: false });
+cust.tickets.push({ id: uid(), subject: 'Refund for cancelled booking', status: 'open', createdAt: day(-2), messages: [
+  { from: 'user', text: 'My plumbing booking was cancelled but I was charged.', at: day(-2) },
+  { from: 'support', text: 'Sorry about that! We are checking with the worker and will update you.', at: day(-1) }] });
+const worker = addUser({ name: 'Anil Kumar', email: 'worker@example.com', phone: '9888800000', role: 'professional', password: 'Test@1234',
+  trade: 'Electrician', available: true, rating: 4.9, jobsDone: 128, serviceRadiusKm: 10 });
+const ord = (service, status, d, address, price, extra) => ({ id: uid(), service, status, scheduledAt: day(d), address, price, ...extra });
+cust.orders.push(ord('Plumbing', 'completed', -5, 'Home - MG Road, Kochi', 450, { workerName: 'Riyas K' }),
+  ord('Electrical', 'accepted', 1, 'Home - MG Road, Kochi', 600, { workerName: 'Anil Kumar' }),
+  ord('Painting', 'pending', 4, 'Office - Infopark, Kochi', 3200, { workerName: 'Manu Das' }));
+worker.orders.push(ord('Electrical', 'pending', 2, 'MG Road, Kochi', 600, { customerName: 'Test Customer' }),
+  ord('Fan installation', 'accepted', 1, 'Infopark, Kochi', 350, { customerName: 'Meera S' }),
+  ord('Wiring check', 'completed', -3, 'Edappally, Kochi', 800, { customerName: 'Joby T' }));
 const refreshTokens = new Map(); // token -> userId (rotating, single use)
 const attempts = new Map();
 
@@ -97,7 +114,8 @@ const routes = {
     if (!b || !b.name || !/^\S+@\S+\.\S+$/.test(b.email || '') || String(b.password || '').length < 8) return send(res, 422, { message: 'Enter a name, a valid email and a password of at least 8 characters.' });
     if (String(b.acceptedTerms) !== 'true') return send(res, 422, { message: 'Terms must be accepted.' });
     if (users.has(b.email.toLowerCase()) || [...users.values()].some(u => b.phone && u.phone === b.phone)) return send(res, 409, { message: 'exists' });
-    send(res, 201, issue(addUser({ name: b.name, email: b.email, phone: b.phone || '', role: b.role === 'professional' ? 'professional' : 'customer', password: b.password })));
+    send(res, 201, issue(addUser({ name: b.name, email: b.email, phone: b.phone || '', role: b.role === 'professional' ? 'professional' : 'customer', password: b.password,
+      ...(b.role === 'professional' ? { trade: String(b.categories || '').replace(/[\[\]"]/g, '').split(',')[0] || 'Professional', available: true, rating: 0, jobsDone: 0, serviceRadiusKm: +b.radiusKm || null } : {}) })));
   },
   'POST /auth/refresh': async (req, res) => {
     const b = await parseBody(req) || {}; const r = refreshTokens.get(b.refreshToken);
@@ -122,10 +140,104 @@ const routes = {
   },
 };
 
+
+// ---- profile area (all require login) ----
+const A = fn => (req, res, url, p) => { const u = authed(req); return u ? fn(req, res, u, url, p) : send(res, 401, {}); };
+const pub = u => ({ id: u.id, name: u.name, email: u.email, phone: u.phone, role: u.role,
+  ...(u.role === 'professional' ? { trade: u.trade, available: u.available, rating: u.rating, jobsDone: u.jobsDone, serviceRadiusKm: u.serviceRadiusKm } : {}) });
+const bad = (res, m, code = 422) => send(res, code, { message: m });
+const text = (v, max = 500) => typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : null;
+const addrBody = b => { const o = { label: text(b.label, 30), line1: text(b.line1, 200), city: text(b.city, 60), pincode: /^\d{6}$/.test(b.pincode) ? b.pincode : null };
+  return Object.values(o).every(Boolean) ? o : null; };
+const setDefault = (u, id) => u.addresses.forEach(a => { a.isDefault = a.id === id; });
+
+Object.assign(routes, {
+  'GET /profile': A((req, res, u) => send(res, 200, pub(u))),
+  'PATCH /profile': A(async (req, res, u) => {
+    const b = await parseBody(req) || {};
+    if (b.name !== undefined) { const n = text(b.name, 60); if (!n) return bad(res, 'Enter a valid name.'); u.name = n; }
+    if (b.available !== undefined) { if (u.role !== 'professional') return bad(res, 'Not allowed', 403); u.available = !!b.available; }
+    send(res, 200, pub(u));
+  }),
+  'POST /profile/email': A(async (req, res, u) => {
+    const b = await parseBody(req) || {}, e = String(b.email || '').toLowerCase();
+    if (u.pass !== hash(String(b.password || ''))) return bad(res, 'Current password is incorrect.', 403);
+    if (!/^\S+@\S+\.\S+$/.test(e)) return bad(res, 'Enter a valid email.');
+    if (users.has(e) && users.get(e) !== u) return bad(res, 'That email is already in use.', 409);
+    users.delete(u.email); u.email = e; users.set(e, u); send(res, 200, pub(u));
+  }),
+  'POST /profile/phone': A(async (req, res, u) => {
+    const b = await parseBody(req) || {};
+    if (u.pass !== hash(String(b.password || ''))) return bad(res, 'Current password is incorrect.', 403);
+    if (!/^\+?\d{10,13}$/.test(b.phone || '')) return bad(res, 'Enter a valid phone number.');
+    if ([...users.values()].some(x => x !== u && x.phone === b.phone)) return bad(res, 'That number is already in use.', 409);
+    u.phone = b.phone; send(res, 200, pub(u));
+  }),
+  'POST /profile/password': A(async (req, res, u) => {
+    const b = await parseBody(req) || {};   // a real server should also revoke other sessions here
+    if (u.pass !== hash(String(b.currentPassword || ''))) return bad(res, 'Current password is incorrect.', 403);
+    if (String(b.newPassword || '').length < 8) return bad(res, 'Use at least 8 characters.');
+    u.pass = hash(b.newPassword); send(res, 200, {});
+  }),
+  'GET /addresses': A((req, res, u) => send(res, 200, { items: u.addresses })),
+  'POST /addresses': A(async (req, res, u) => {
+    const o = addrBody(await parseBody(req) || {}); if (!o) return bad(res, 'Fill in all address fields.');
+    if (u.addresses.length >= 10) return bad(res, 'You can save up to 10 addresses.');
+    const a = { id: uid(), ...o, isDefault: u.addresses.length === 0 }; u.addresses.push(a); send(res, 201, a);
+  }),
+  'GET /orders': A((req, res, u) => send(res, 200, { items: [...u.orders].sort((a, b) => new Date(b.scheduledAt) - new Date(a.scheduledAt)) })),
+  'GET /tickets': A((req, res, u) => send(res, 200, { items: u.tickets.map(({ messages, ...t }) => t).reverse() })),
+  'POST /tickets': A(async (req, res, u) => {
+    const b = await parseBody(req) || {}, subject = text(b.subject, 120), msg = text(b.message, 2000);
+    if (!subject || !msg) return bad(res, 'Enter a subject and a message.');
+    const t = { id: uid(), subject, status: 'open', createdAt: new Date().toISOString(), messages: [{ from: 'user', text: msg, at: new Date().toISOString() }] };
+    u.tickets.push(t); send(res, 201, { id: t.id });
+  }),
+  'GET /support': (req, res) => send(res, 200, { phone: '+91 80000 12345', email: 'support@qazvuwork.test', hours: 'Mon-Sat, 9 AM - 8 PM' }),
+});
+
+// routes with an id in the path: [method, pattern, handler(req,res,user,url,[id])]
+const dyn = [
+  ['PUT', /^\/addresses\/([\w-]+)$/, async (req, res, u, url, [id]) => {
+    const a = u.addresses.find(x => x.id === id); if (!a) return bad(res, 'Not found', 404);
+    const b = await parseBody(req) || {}, o = addrBody(b); if (!o) return bad(res, 'Fill in all address fields.');
+    Object.assign(a, o); if (b.isDefault === true) setDefault(u, id); send(res, 200, a);
+  }],
+  ['DELETE', /^\/addresses\/([\w-]+)$/, (req, res, u, url, [id]) => {
+    const i = u.addresses.findIndex(x => x.id === id); if (i < 0) return bad(res, 'Not found', 404);
+    const [gone] = u.addresses.splice(i, 1); if (gone.isDefault && u.addresses[0]) u.addresses[0].isDefault = true; send(res, 200, {});
+  }],
+  ['POST', /^\/orders\/([\w-]+)\/cancel$/, (req, res, u, url, [id]) => {
+    const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    if (!['pending', 'accepted'].includes(o.status)) return bad(res, 'This order can no longer be cancelled.', 409);
+    o.status = 'cancelled'; send(res, 200, o);
+  }],
+  ['POST', /^\/orders\/([\w-]+)\/status$/, async (req, res, u, url, [id]) => {
+    if (u.role !== 'professional') return bad(res, 'Not allowed', 403);
+    const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    const to = (await parseBody(req) || {}).status;
+    const ok = (o.status === 'pending' && (to === 'accepted' || to === 'declined')) || (o.status === 'accepted' && to === 'completed');
+    if (!ok) return bad(res, 'Invalid status change.', 409);
+    o.status = to === 'declined' ? 'cancelled' : to; if (to === 'completed') u.jobsDone++; send(res, 200, o);
+  }],
+  ['GET', /^\/tickets\/([\w-]+)$/, (req, res, u, url, [id]) => {
+    const t = u.tickets.find(x => x.id === id); t ? send(res, 200, t) : bad(res, 'Not found', 404);
+  }],
+  ['POST', /^\/tickets\/([\w-]+)\/messages$/, async (req, res, u, url, [id]) => {
+    const t = u.tickets.find(x => x.id === id); if (!t) return bad(res, 'Not found', 404);
+    if (t.status !== 'open') return bad(res, 'This ticket is closed.', 409);
+    const m = text((await parseBody(req) || {}).text, 2000); if (!m) return bad(res, 'Write a message.');
+    t.messages.push({ from: 'user', text: m, at: new Date().toISOString() });
+    setTimeout(() => t.messages.push({ from: 'support', text: 'Thanks, our team has your message and will reply soon.', at: new Date().toISOString() }), 3000);
+    send(res, 200, t);
+  }],
+];
+
 const handler = async (req, res) => {
-  const url = new URL(req.url, 'https://x'); const h = routes[`${req.method} ${url.pathname}`];
+  const url = new URL(req.url, 'https://x'); let h = routes[`${req.method} ${url.pathname}`], params = [];
+  if (!h) for (const [m, re, fn] of dyn) { const r = m === req.method && re.exec(url.pathname); if (r) { h = A(fn); params = r.slice(1); break; } }
   console.log(req.method, url.pathname); // never logs bodies or tokens
-  try { h ? await h(req, res, url) : send(res, 404, { message: 'Not found' }); } catch { if (!res.headersSent) send(res, 500, { message: 'Server error' }); }
+  try { h ? await h(req, res, url, params) : send(res, 404, { message: 'Not found' }); } catch { if (!res.headersSent) send(res, 500, { message: 'Server error' }); }
 };
 const server = hasCerts
   ? https.createServer({ key: cert('server.key'), cert: cert('server.pem'), minVersion: 'TLSv1.2' }, handler)

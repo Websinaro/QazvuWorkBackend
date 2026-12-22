@@ -14,3 +14,6 @@ Use `10.0.2.2` on the Android emulator, or `https://<LAN IP>:8443` on a real pho
 Seed login: `test@example.com` / `Test@1234`. Signup works (customer and professional, photo accepted and discarded).
 Access tokens last 120 s so you can watch refresh work; refresh tokens rotate and work once.
 Data resets on restart. Worker distances are computed from the location the app sends.
+
+Seed logins (password `Test@1234`): customer `test@example.com`, worker `worker@example.com`.
+Profile data (addresses, orders, tickets) is per user and resets on restart.
