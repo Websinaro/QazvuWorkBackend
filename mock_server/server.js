@@ -46,8 +46,16 @@ const pro = (name, email, phone, trade, rating, jobsDone) => addUser({ name, ema
 const riyas = pro('Riyas K', 'riyas@example.com', '9888800001', 'Plumber', 4.8, 96);
 const manu = pro('Manu Das', 'manu@example.com', '9888800002', 'Painter', 4.7, 74);
 const suresh = pro('Suresh P', 'suresh@example.com', '9888800003', 'Carpenter', 4.6, 51);
+// Worker details are looked up live so rating and job count stay current.
+const times = (status, d) => {
+  const made = d - 2;
+  return { createdAt: day(Math.min(made, -0.1)),
+    ...(status === 'accepted' || status === 'completed' ? { acceptedAt: day(Math.min(made + 0.5, -0.05)) } : {}),
+    ...(status === 'completed' ? { completedAt: day(d + 0.1) } : {}),
+    ...(status === 'cancelled' ? { cancelledAt: day(made + 0.5), cancelledBy: 'worker' } : {}) };
+};
 const book = (c, w, service, status, d, address, price) => {
-  const id = uid(), o = ord(service, status, d, address, price);
+  const id = uid(), o = { ...ord(service, status, d, address, price), ...times(status, d), trackingEnabled: false };
   c.orders.push({ ...o, id, workerName: w.name, peerId: w.id });
   w.orders.push({ ...o, id, customerName: c.name, peerId: c.id });
 };
@@ -55,8 +63,11 @@ book(cust, worker, 'Electrical', 'accepted', 1, 'Home - MG Road, Kochi', 600);
 book(cust, manu, 'Painting', 'pending', 4, 'Office - Infopark, Kochi', 3200);
 book(cust, riyas, 'Plumbing', 'completed', -5, 'Home - MG Road, Kochi', 450);
 book(cust, suresh, 'Carpentry', 'completed', -20, 'Home - MG Road, Kochi', 900);
-worker.orders.push(ord('Fan installation', 'accepted', 1, 'Infopark, Kochi', 350, { customerName: 'Meera S' }),
-  ord('Wiring check', 'completed', -3, 'Edappally, Kochi', 800, { customerName: 'Joby T' }));
+book(cust, suresh, 'Furniture repair', 'cancelled', -8, 'Home - MG Road, Kochi', 500);
+// Anil has tracking switched on, so "Track worker" can be tested.
+for (const u of [cust, worker]) u.orders.find(o => o.service === 'Electrical').trackingEnabled = true;
+worker.orders.push(ord('Fan installation', 'accepted', 1, 'Infopark, Kochi', 350, { customerName: 'Meera S', trackingEnabled: false, ...times('accepted', 1) }),
+  ord('Wiring check', 'completed', -3, 'Edappally, Kochi', 800, { customerName: 'Joby T', ...times('completed', -3) }));
 const refreshTokens = new Map(); // token -> userId (rotating, single use)
 const attempts = new Map();
 
@@ -160,8 +171,19 @@ const bad = (res, m, code = 422) => send(res, code, { message: m });
 const text = (v, max = 500) => typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : null;
 const addrBody = b => { const o = { label: text(b.label, 30), line1: text(b.line1, 200), city: text(b.city, 60), pincode: /^\d{6}$/.test(b.pincode) ? b.pincode : null };
   return Object.values(o).every(Boolean) ? o : null; };
-const publicOrder = ({ peerId, ...o }) => o;
-const syncPeer = o => { for (const x of users.values()) for (const t of x.orders) if (t.id === o.id) t.status = o.status; };
+const publicOrder = ({ peerId, ...o }) => {
+  const w = o.workerName && [...users.values()].find(u => u.id === peerId);
+  return w ? { ...o, trade: w.trade, rating: w.rating, jobsDone: w.jobsDone } : o;
+};
+// Only these fields are shared between the two copies of a booking.
+const SHARED = ['status', 'acceptedAt', 'completedAt', 'cancelledAt', 'cancelledBy', 'trackingEnabled'];
+// Copies a change to the other side and tells both phones to refresh.
+const syncPeer = o => {
+  for (const x of users.values()) for (const t of x.orders) if (t.id === o.id) {
+    for (const k of SHARED) if (o[k] !== undefined) t[k] = o[k];
+    rt.notify(x.id, o.id);
+  }
+};
 const setDefault = (u, id) => u.addresses.forEach(a => { a.isDefault = a.id === id; });
 
 Object.assign(routes, {
@@ -231,7 +253,8 @@ const dyn = [
   ['POST', /^\/orders\/([\w-]+)\/cancel$/, (req, res, u, url, [id]) => {
     const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
     if (!['pending', 'accepted'].includes(o.status)) return bad(res, 'This order can no longer be cancelled.', 409);
-    o.status = 'cancelled'; syncPeer(o); send(res, 200, publicOrder(o));
+    Object.assign(o, { status: 'cancelled', cancelledAt: new Date().toISOString(), trackingEnabled: false,
+      cancelledBy: u.role === 'professional' ? 'worker' : 'customer' }); syncPeer(o); send(res, 200, publicOrder(o));
   }],
   ['POST', /^\/orders\/([\w-]+)\/status$/, async (req, res, u, url, [id]) => {
     if (u.role !== 'professional') return bad(res, 'Not allowed', 403);
@@ -239,7 +262,18 @@ const dyn = [
     const to = (await parseBody(req) || {}).status;
     const ok = (o.status === 'pending' && (to === 'accepted' || to === 'declined')) || (o.status === 'accepted' && to === 'completed');
     if (!ok) return bad(res, 'Invalid status change.', 409);
-    o.status = to === 'declined' ? 'cancelled' : to; if (to === 'completed') u.jobsDone++; syncPeer(o); send(res, 200, publicOrder(o));
+    const now = new Date().toISOString();
+    if (to === 'accepted') Object.assign(o, { status: to, acceptedAt: now, trackingEnabled: false });
+    if (to === 'declined') Object.assign(o, { status: 'cancelled', cancelledAt: now, cancelledBy: 'worker' });
+    if (to === 'completed') { Object.assign(o, { status: to, completedAt: now, trackingEnabled: false }); u.jobsDone++; }
+    syncPeer(o); send(res, 200, publicOrder(o));
+  }],
+  ['POST', /^\/orders\/([\w-]+)\/tracking$/, async (req, res, u, url, [id]) => {
+    if (u.role !== 'professional') return bad(res, 'Not allowed', 403);
+    const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    const b = await parseBody(req) || {};
+    if (o.status !== 'accepted' || typeof b.enabled !== 'boolean') return bad(res, 'Tracking can only be changed on an accepted job.', 409);
+    o.trackingEnabled = b.enabled; syncPeer(o); send(res, 200, publicOrder(o));
   }],
   ['GET', /^\/tickets\/([\w-]+)$/, (req, res, u, url, [id]) => {
     const t = u.tickets.find(x => x.id === id); t ? send(res, 200, t) : bad(res, 'Not found', 404);

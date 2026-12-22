@@ -236,5 +236,8 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
 
   setInterval(() => { for (const ws of sockets) if (ws.userId && ws.exp <= Date.now() / 1000) close(ws, 4001); }, 5000).unref();
 
-  return { upgrade, connections, history, callConfig };
+  // Booking changed: the app re-reads /orders. No details travel in the frame.
+  const notify = (userId, bookingId) => { for (const s of socketsOf(userId)) push(s, { type: 'booking', bookingId }); };
+
+  return { upgrade, connections, history, callConfig, notify };
 };

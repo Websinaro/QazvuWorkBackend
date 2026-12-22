@@ -10,6 +10,7 @@ input,button{font:inherit;padding:8px;margin:3px 0}
 <p>Play the other side of a booking while you test the app.</p>
 <div><input id="email" value="worker@example.com"> <input id="pass" type="password" value="Test@1234"> <button id="login">Log in</button></div>
 <div id="list"></div>
+<div id="jobs"></div>
 <div id="log"></div>
 <div><input id="text" placeholder="Message"> <button id="sendBtn">Send</button></div>
 <div><button id="hold">Hold / resume</button></div>
@@ -41,6 +42,7 @@ $('login').onclick = async () => {
   ws.onopen = () => tx({ type: 'auth', token });
   ws.onclose = () => log('Socket closed');
   ws.onmessage = e => onMessage(JSON.parse(e.data));
+  loadJobs();
   const c = await api('/connections');
   $('list').replaceChildren(...[...c.current, ...c.previous].filter(x => x.canConnect).map(x => {
     const b = document.createElement('button');
@@ -49,6 +51,28 @@ $('login').onclick = async () => {
     return b;
   }));
 };
+
+// Accept, reject, complete and tracking, to watch the Booking page update live.
+async function loadJobs() {
+  const { items } = await api('/orders');
+  const act = (label, path, body) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = async () => {
+      const r = await fetch(path, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!r.ok) log('Error: ' + (await r.json()).message);
+      loadJobs();
+    };
+    return b;
+  };
+  $('jobs').replaceChildren(...items.filter(o => o.customerName && ['pending', 'accepted'].includes(o.status)).map(o => {
+    const d = document.createElement('div'), p = '/orders/' + o.id;
+    d.append(o.service + ' - ' + o.customerName + ' (' + o.status + ') ');
+    if (o.status === 'pending') d.append(act('Accept', p + '/status', { status: 'accepted' }), act('Reject', p + '/status', { status: 'declined' }));
+    else d.append(act('Complete', p + '/status', { status: 'completed' }), act('Tracking ' + (o.trackingEnabled ? 'off' : 'on'), p + '/tracking', { enabled: !o.trackingEnabled }));
+    return d;
+  }));
+}
 
 async function open(id, name) {
   current = id; $('log').textContent = ''; log('Booking with ' + name);
@@ -107,6 +131,7 @@ $('end').onclick = () => { if (call) callTx('end'); cleanup('ended'); };
 
 async function onMessage(m) {
   if (m.type === 'ready') log('Connected');
+  if (m.type === 'booking') return loadJobs();
   if (m.type === 'error') log('Error: ' + m.message);
   if (m.type === 'message') {
     if (m.bookingId === current) log((m.message.mine ? 'me: ' : 'them: ') + m.message.text);
