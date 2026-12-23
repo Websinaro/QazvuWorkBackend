@@ -92,11 +92,19 @@ const SERVICES = [
   S('Packers & Movers', 'moving', '#E07A1F', 'shifting relocation transport'),
 ];
 // dLat/dLng offsets in degrees from the customer (~111 km per degree)
-const WORKERS = [
-  ['Riyas K', 'Plumber', 4.8, true, 0.040, 0.050], ['Anil Kumar', 'Electrician', 4.9, true, 0.012, -0.010],
-  ['Suresh P', 'Carpenter', 4.6, false, -0.020, 0.030], ['Manu Das', 'Painter', 4.7, true, 0.006, 0.008],
-  ['Shaji Thomas', 'AC Technician', 4.5, true, -0.050, -0.040], ['Joseph M', 'Mason', 4.4, true, 0.100, 0.020],
-];
+// Home list: [email, latitude offset, longitude offset, price per visit]. Each is a real account.
+pro('Shaji Thomas', 'shaji@example.com', '9888800004', 'AC Technician', 4.5, 40);
+pro('Joseph M', 'joseph@example.com', '9888800005', 'Mason', 4.4, 33);
+suresh.available = false;
+const WORKERS = [['riyas', 0.040, 0.050, 450], ['worker', 0.012, -0.010, 600], ['suresh', -0.020, 0.030, 900],
+  ['manu', 0.006, 0.008, 800], ['shaji', -0.050, -0.040, 700], ['joseph', 0.100, 0.020, 1000]]
+  .map(([n, dLa, dLo, price]) => {
+    const u = users.get(`${n}@example.com`);
+    // To test images, set u.photoUrl and u.gallery to https image links.
+    Object.assign(u, { price, area: 'Kochi', gallery: [],
+      about: `Hi, I am ${u.name}, a ${u.trade.toLowerCase()} in Kochi. I focus on clean, dependable work and explain the job before I start.` });
+    return { u, dLa, dLo };
+  });
 const km = (la1, lo1, la2, lo2) => {
   const r = Math.PI / 180, a = Math.sin((la2 - la1) * r / 2) ** 2 + Math.cos(la1 * r) * Math.cos(la2 * r) * Math.sin((lo2 - lo1) * r / 2) ** 2;
   return 12742 * Math.asin(Math.sqrt(a));
@@ -155,7 +163,7 @@ const routes = {
   'GET /terms': (req, res, url) => { const r = url.searchParams.get('role'); TERMS[r] ? send(res, 200, { version: 'mock-1.0', text: TERMS[r] }) : send(res, 400, {}); },
   'POST /workers/nearby': async (req, res) => {
     const b = await parseBody(req) || {}; const has = typeof b.latitude === 'number' && typeof b.longitude === 'number';
-    const items = WORKERS.map(([name, trade, rating, available, dLa, dLo], i) => ({ id: `w${i}`, name, trade, rating, available,
+    const items = WORKERS.map(({ u, dLa, dLo }) => ({ id: u.id, name: u.name, trade: u.trade, rating: u.rating, available: u.available, photoUrl: u.photoUrl,
       ...(has ? { distanceKm: km(b.latitude, b.longitude, b.latitude + dLa, b.longitude + dLo) } : {}) }))
       .sort((a, b) => b.rating - a.rating || (a.distanceKm ?? 1e9) - (b.distanceKm ?? 1e9));
     send(res, 200, { items });
@@ -221,6 +229,23 @@ Object.assign(routes, {
     const a = { id: uid(), ...o, isDefault: u.addresses.length === 0 }; u.addresses.push(a); send(res, 201, a);
   }),
   'GET /orders': A((req, res, u) => send(res, 200, { items: u.orders.map(publicOrder).sort((a, b) => new Date(b.scheduledAt) - new Date(a.scheduledAt)) })),
+  'POST /orders': A(async (req, res, u) => {
+    if (u.role !== 'customer') return bad(res, 'Only customer accounts can book.', 403);
+    const b = await parseBody(req) || {};
+    const w = WORKERS.find(x => x.u.id === b.workerId)?.u, a = u.addresses.find(x => x.id === b.addressId);
+    if (!w) return bad(res, 'Worker not found.', 404);
+    if (!w.available) return bad(res, 'This worker is busy right now.', 409);
+    if (!a) return bad(res, 'Choose an address.');
+    const at = Date.parse(b.scheduledAt);
+    if (!(at > Date.now() && at < Date.now() + 61 * 86400000)) return bad(res, 'Choose a time within the next 60 days.');
+    if (u.orders.some(o => o.peerId === w.id && o.status === 'pending')) return bad(res, 'You already have a pending request with this worker.', 409);
+    const id = uid(), o = { id, service: w.trade, status: 'pending', scheduledAt: new Date(at).toISOString(), createdAt: new Date().toISOString(),
+      address: `${a.label} - ${a.line1}, ${a.city} ${a.pincode}`, price: w.price, trackingEnabled: false };
+    u.orders.push({ ...o, workerName: w.name, peerId: w.id });
+    w.orders.push({ ...o, customerName: u.name, peerId: u.id });
+    rt.notify(u.id, id); rt.notify(w.id, id);
+    send(res, 201, publicOrder(u.orders.at(-1)));
+  }),
   'GET /tickets': A((req, res, u) => send(res, 200, { items: u.tickets.map(({ messages, ...t }) => t).reverse() })),
   'POST /tickets': A(async (req, res, u) => {
     const b = await parseBody(req) || {}, subject = text(b.subject, 120), msg = text(b.message, 2000);
@@ -290,6 +315,12 @@ const dyn = [
 
 const handler = async (req, res) => {
   const url = new URL(req.url, 'https://x'); let h = routes[`${req.method} ${url.pathname}`], params = [];
+  const wm = !h && req.method === 'GET' && /^\/workers\/([\w-]+)$/.exec(url.pathname);
+  if (wm) h = () => { // public profile: no phone or email
+    const w = WORKERS.find(x => x.u.id === wm[1])?.u;
+    return w ? send(res, 200, { id: w.id, name: w.name, trade: w.trade, rating: w.rating, jobsDone: w.jobsDone, available: w.available,
+      price: w.price, area: w.area, about: w.about, gallery: w.gallery }) : bad(res, 'Not found', 404);
+  };
   if (!h) for (const [m, re, fn] of dyn) { const r = m === req.method && re.exec(url.pathname); if (r) { h = A(fn); params = r.slice(1); break; } }
   console.log(req.method, url.pathname); // never logs bodies or tokens
   try { h ? await h(req, res, url, params) : send(res, 404, { message: 'Not found' }); } catch { if (!res.headersSent) send(res, 500, { message: 'Server error' }); }
