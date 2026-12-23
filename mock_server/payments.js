@@ -9,6 +9,7 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
   const BASE = env.CASHFREE_BASE || (production ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg');
   const PERCENT = Number(env.COMMISSION_PERCENT ?? 10);
   const PUBLIC = (env.PUBLIC_URL || '').replace(/\/$/, '');
+  const BUSINESS_TYPE = env.CASHFREE_BUSINESS_TYPE || 'Miscellaneous';
   if (!(PERCENT >= 0 && PERCENT < 100)) throw new Error('COMMISSION_PERCENT must be 0-99');
   if (production && !live) throw new Error('Production needs Cashfree keys');
 
@@ -81,7 +82,7 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
       const vendorId = idOf('w', u.id);
       const body = { vendor_id: vendorId, status: 'ACTIVE', name, email: u.email, phone, verify_account: true,
         dashboard_access: false, schedule_option: 1, // T+1 settlement
-        kyc_details: { account_type: 'INDIVIDUAL', pan },
+        kyc_details: { account_type: 'INDIVIDUAL', business_type: BUSINESS_TYPE, pan },
         ...(useUpi ? { upi: { vpa: upi, account_holder: name } } : { bank: { account_number: acc, account_holder: name, ifsc } }) };
       try {
         let status = 'ACTIVE';
