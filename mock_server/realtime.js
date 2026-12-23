@@ -27,8 +27,9 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
 
   // Allow-list: add fields here on purpose, never spread the user object.
   const contact = (user, { o, peer }) => ({
-    bookingId: o.id, name: peer.name, role: peer.role === 'professional' ? 'worker' : 'customer',
-    ...(peer.role === 'professional' ? { trade: peer.trade, rating: peer.rating, jobsDone: peer.jobsDone } : {}),
+    // The role comes from the booking: a worker can also be someone's customer.
+    bookingId: o.id, name: peer.name, role: o.customerName ? 'customer' : 'worker',
+    ...(!o.customerName ? { trade: peer.trade, rating: peer.rating, jobsDone: peer.jobsDone } : {}),
     service: o.service, status: o.status, scheduledAt: o.scheduledAt, price: o.price,
     canConnect: TALK.includes(o.status),
   });

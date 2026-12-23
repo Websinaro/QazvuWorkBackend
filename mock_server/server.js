@@ -66,6 +66,12 @@ book(cust, suresh, 'Carpentry', 'completed', -20, 'Home - MG Road, Kochi', 900);
 book(cust, suresh, 'Furniture repair', 'cancelled', -8, 'Home - MG Road, Kochi', 500);
 // Anil has tracking switched on, so "Track worker" can be tested.
 for (const u of [cust, worker]) u.orders.find(o => o.service === 'Electrical').trackingEnabled = true;
+// Anil's own booking, and an emergency request waiting for him.
+book(worker, riyas, 'Plumbing', 'accepted', 2, 'Infopark, Kochi', 450);
+{ const id = uid(), o = { ...ord('Electrician', 'pending', 0, 'Home - MG Road, Kochi', 600), id, createdAt: new Date().toISOString(),
+    emergency: true, issue: 'Sparks from the main switch board', lat: 9.9816, lng: 76.2999 };
+  cust.orders.push({ ...o, workerName: worker.name, peerId: worker.id });
+  worker.orders.push({ ...o, customerName: cust.name, peerId: cust.id }); }
 worker.orders.push(ord('Fan installation', 'accepted', 1, 'Infopark, Kochi', 350, { customerName: 'Meera S', trackingEnabled: false, ...times('accepted', 1) }),
   ord('Wiring check', 'completed', -3, 'Edappally, Kochi', 800, { customerName: 'Joby T', ...times('completed', -3) }));
 const refreshTokens = new Map(); // token -> userId (rotating, single use)
@@ -179,12 +185,24 @@ const bad = (res, m, code = 422) => send(res, code, { message: m });
 const text = (v, max = 500) => typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : null;
 const addrBody = b => { const o = { label: text(b.label, 30), line1: text(b.line1, 200), city: text(b.city, 60), pincode: /^\d{6}$/.test(b.pincode) ? b.pincode : null };
   return Object.values(o).every(Boolean) ? o : null; };
-const publicOrder = ({ peerId, ...o }) => {
+const RATE_PER_10KM = 18;
+const distanceOf = o => [o.fromLat, o.fromLng, o.lat, o.lng].every(Number.isFinite)
+  ? Math.round(km(o.fromLat, o.fromLng, o.lat, o.lng) * 10) / 10 : null;
+const rupees = v => Number.isInteger(v) && v >= 0 && v <= 99999;
+const publicOrder = ({ peerId, fromLat, fromLng, otpTries, otpLockedUntil, ...o }) => {
+  if (o.customerName && o.stage === 'billing') {
+    const d = distanceOf({ ...o, fromLat, fromLng });
+    Object.assign(o, { ratePer10Km: RATE_PER_10KM, ...(d === null ? {} : { distanceKm: d }) });
+  }
+  // The worker (customerName) gets the exact spot only while the job is accepted.
+  if (o.customerName && o.status !== 'accepted') { delete o.lat; delete o.lng; }
   const w = o.workerName && [...users.values()].find(u => u.id === peerId);
   return w ? { ...o, trade: w.trade, rating: w.rating, jobsDone: w.jobsDone } : o;
 };
 // Only these fields are shared between the two copies of a booking.
-const SHARED = ['status', 'acceptedAt', 'completedAt', 'cancelledAt', 'cancelledBy', 'trackingEnabled'];
+const SHARED = ['status', 'acceptedAt', 'completedAt', 'cancelledAt', 'cancelledBy', 'trackingEnabled',
+  'stage', 'onTheWayAt', 'arrivedAt', 'nextVisitAt', 'visitNote', 'bill', 'price', 'paymentStatus', 'paidAt'];
+const copies = o => [...users.values()].flatMap(x => x.orders.filter(t => t.id === o.id));
 // Copies a change to the other side and tells both phones to refresh.
 const syncPeer = o => {
   for (const x of users.values()) for (const t of x.orders) if (t.id === o.id) {
@@ -230,17 +248,22 @@ Object.assign(routes, {
   }),
   'GET /orders': A((req, res, u) => send(res, 200, { items: u.orders.map(publicOrder).sort((a, b) => new Date(b.scheduledAt) - new Date(a.scheduledAt)) })),
   'POST /orders': A(async (req, res, u) => {
-    if (u.role !== 'customer') return bad(res, 'Only customer accounts can book.', 403);
     const b = await parseBody(req) || {};
     const w = WORKERS.find(x => x.u.id === b.workerId)?.u, a = u.addresses.find(x => x.id === b.addressId);
     if (!w) return bad(res, 'Worker not found.', 404);
+    if (w === u) return bad(res, 'You cannot book yourself.', 409);
     if (!w.available) return bad(res, 'This worker is busy right now.', 409);
     if (!a) return bad(res, 'Choose an address.');
-    const at = Date.parse(b.scheduledAt);
+    const emergency = b.emergency === true;
+    const at = emergency ? Date.now() + 60000 : Date.parse(b.scheduledAt);
+    const spot = Number.isFinite(b.lat) && Number.isFinite(b.lng) && Math.abs(b.lat) <= 90 && Math.abs(b.lng) <= 180
+      ? { lat: b.lat, lng: b.lng } : {};
+    const issue = text(b.issue, 500), landmark = text(b.landmark, 100);
     if (!(at > Date.now() && at < Date.now() + 61 * 86400000)) return bad(res, 'Choose a time within the next 60 days.');
     if (u.orders.some(o => o.peerId === w.id && o.status === 'pending')) return bad(res, 'You already have a pending request with this worker.', 409);
     const id = uid(), o = { id, service: w.trade, status: 'pending', scheduledAt: new Date(at).toISOString(), createdAt: new Date().toISOString(),
-      address: `${a.label} - ${a.line1}, ${a.city} ${a.pincode}`, price: w.price, trackingEnabled: false };
+      address: `${a.label} - ${a.line1}, ${a.city} ${a.pincode}`, price: w.price, trackingEnabled: false,
+      emergency, ...spot, ...(issue ? { issue } : {}), ...(landmark ? { landmark } : {}) };
     u.orders.push({ ...o, workerName: w.name, peerId: w.id });
     w.orders.push({ ...o, customerName: u.name, peerId: u.id });
     rt.notify(u.id, id); rt.notify(w.id, id);
@@ -277,25 +300,86 @@ const dyn = [
   }],
   ['POST', /^\/orders\/([\w-]+)\/cancel$/, (req, res, u, url, [id]) => {
     const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
-    if (!['pending', 'accepted'].includes(o.status)) return bad(res, 'This order can no longer be cancelled.', 409);
+    if (!['pending', 'accepted'].includes(o.status) || (!o.customerName && ['arrived', 'otp', 'billing'].includes(o.stage)))
+      return bad(res, 'This order can no longer be cancelled.', 409);
     Object.assign(o, { status: 'cancelled', cancelledAt: new Date().toISOString(), trackingEnabled: false,
-      cancelledBy: u.role === 'professional' ? 'worker' : 'customer' }); syncPeer(o); send(res, 200, publicOrder(o));
+      cancelledBy: o.customerName ? 'worker' : 'customer' }); syncPeer(o); send(res, 200, publicOrder(o));
   }],
   ['POST', /^\/orders\/([\w-]+)\/status$/, async (req, res, u, url, [id]) => {
-    if (u.role !== 'professional') return bad(res, 'Not allowed', 403);
     const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
-    const to = (await parseBody(req) || {}).status;
-    const ok = (o.status === 'pending' && (to === 'accepted' || to === 'declined')) || (o.status === 'accepted' && to === 'completed');
+    if (!o.customerName) return bad(res, 'Not allowed', 403); // only the booked worker
+    const body = await parseBody(req) || {}, to = body.status;
+    if (to === 'completed') return bad(res, "Finish the job with the customer's code.", 409);
+    const ok = o.status === 'pending' && (to === 'accepted' || to === 'declined');
     if (!ok) return bad(res, 'Invalid status change.', 409);
     const now = new Date().toISOString();
-    if (to === 'accepted') Object.assign(o, { status: to, acceptedAt: now, trackingEnabled: false });
+    if (to === 'accepted') Object.assign(o, { status: to, acceptedAt: now, trackingEnabled: false },
+      Number.isFinite(body.lat) && Number.isFinite(body.lng) && Math.abs(body.lat) <= 90 && Math.abs(body.lng) <= 180
+        ? { fromLat: body.lat, fromLng: body.lng } : {});
     if (to === 'declined') Object.assign(o, { status: 'cancelled', cancelledAt: now, cancelledBy: 'worker' });
-    if (to === 'completed') { Object.assign(o, { status: to, completedAt: now, trackingEnabled: false }); u.jobsDone++; }
     syncPeer(o); send(res, 200, publicOrder(o));
   }],
-  ['POST', /^\/orders\/([\w-]+)\/tracking$/, async (req, res, u, url, [id]) => {
-    if (u.role !== 'professional') return bad(res, 'Not allowed', 403);
+  ['POST', /^\/orders\/([\w-]+)\/stage$/, async (req, res, u, url, [id]) => {
     const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    if (!o.customerName) return bad(res, 'Not allowed', 403);
+    const b = await parseBody(req) || {}, from = { on_the_way: [undefined, 'more_days'], arrived: ['on_the_way'], more_days: ['arrived', 'otp'] };
+    if (o.status !== 'accepted' || !Object.hasOwn(from, b.stage) || !from[b.stage].includes(o.stage)) return bad(res, 'Invalid status change.', 409);
+    const now = new Date().toISOString();
+    if (b.stage === 'on_the_way') Object.assign(o, { onTheWayAt: now });
+    if (b.stage === 'arrived') Object.assign(o, { arrivedAt: now, trackingEnabled: false });
+    if (b.stage === 'more_days') {
+      const next = Date.parse(b.nextVisitAt);
+      if (!(next > Date.now())) return bad(res, 'Choose a future date for the next visit.');
+      Object.assign(o, { nextVisitAt: new Date(next).toISOString(), visitNote: text(b.note, 200) || null });
+    }
+    if (b.stage === 'more_days') for (const t of copies(o)) delete t.completionOtp;
+    o.stage = b.stage; syncPeer(o); send(res, 200, publicOrder(o));
+  }],
+  ['POST', /^\/orders\/([\w-]+)\/finish$/, (req, res, u, url, [id]) => {
+    const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    if (!o.customerName) return bad(res, 'Not allowed', 403);
+    if (o.status !== 'accepted' || o.stage !== 'arrived') return bad(res, 'Mark yourself as arrived first.', 409);
+    const customer = copies(o).find(t => !t.customerName);
+    if (!customer) return bad(res, 'This demo booking has no customer account.', 409);
+    // Only the customer's copy holds the code; it is never synced to the worker.
+    customer.completionOtp = String(crypto.randomInt(10000)).padStart(4, '0');
+    o.stage = 'otp'; syncPeer(o); send(res, 200, publicOrder(o));
+  }],
+  ['POST', /^\/orders\/([\w-]+)\/otp$/, async (req, res, u, url, [id]) => {
+    const code = String((await parseBody(req) || {}).code || '');
+    const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    if (!o.customerName) return bad(res, 'Not allowed', 403);
+    if (o.status !== 'accepted' || o.stage !== 'otp') return bad(res, 'No code is waiting.', 409);
+    if (o.otpLockedUntil > Date.now()) return bad(res, 'Too many wrong codes. Try again in 10 minutes.', 429);
+    const customer = copies(o).find(t => !t.customerName);
+    if (code !== customer.completionOtp) {
+      o.otpTries = (o.otpTries || 0) + 1;
+      if (o.otpTries >= 5) Object.assign(o, { otpTries: 0, otpLockedUntil: Date.now() + 600000 });
+      return bad(res, 'Wrong code.', 422);
+    }
+    delete customer.completionOtp;
+    o.stage = 'billing'; syncPeer(o); send(res, 200, publicOrder(o));
+  }],
+  ['POST', /^\/orders\/([\w-]+)\/bill$/, async (req, res, u, url, [id]) => {
+    const b = await parseBody(req) || {};
+    const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    if (!o.customerName) return bad(res, 'Not allowed', 403);
+    if (o.status !== 'accepted' || o.stage !== 'billing') return bad(res, "Verify the customer's code first.", 409);
+    const parts = Array.isArray(b.parts) ? b.parts : [];
+    if (!rupees(b.labour) || !rupees(b.other) || parts.length > 20 || !parts.every(p => p && text(p.name, 60) && rupees(p.price)))
+      return bad(res, 'Check the amounts and part names.');
+    const auto = distanceOf(o), d = auto ?? b.distanceKm;
+    if (!(Number.isFinite(d) && d >= 0 && d <= 500)) return bad(res, 'Enter a distance between 0 and 500 km.');
+    const travel = Math.round(d * RATE_PER_10KM / 10);
+    const total = b.labour + b.other + travel + parts.reduce((s, p) => s + p.price, 0);
+    Object.assign(o, { status: 'completed', completedAt: new Date().toISOString(), trackingEnabled: false, price: total, paymentStatus: 'due',
+      bill: { distanceKm: Math.round(d * 10) / 10, distanceAuto: auto !== null, travel, labour: b.labour,
+        parts: parts.map(p => ({ name: text(p.name, 60), price: p.price })), other: b.other, otherNote: text(b.otherNote, 100), total } });
+    u.jobsDone++; syncPeer(o); send(res, 200, publicOrder(o));
+  }],
+  ['POST', /^\/orders\/([\w-]+)\/tracking$/, async (req, res, u, url, [id]) => {
+    const o = u.orders.find(x => x.id === id); if (!o) return bad(res, 'Not found', 404);
+    if (!o.customerName) return bad(res, 'Not allowed', 403); // only the booked worker
     const b = await parseBody(req) || {};
     if (o.status !== 'accepted' || typeof b.enabled !== 'boolean') return bad(res, 'Tracking can only be changed on an accepted job.', 409);
     o.trackingEnabled = b.enabled; syncPeer(o); send(res, 200, publicOrder(o));
@@ -330,3 +414,10 @@ const server = hasCerts
   : require('http').createServer(handler);
 server.on('upgrade', rt.upgrade);
 server.listen(PORT, '0.0.0.0', () => console.log(`Mock API on ${hasCerts ? 'https' : 'http'}://0.0.0.0:${PORT}  (access token ${ACCESS_TTL}s)\nLogin: test@example.com / Test@1234`));
+
+// Payments (Cashfree). Registered last so the helpers above exist.
+{
+  const pay = require('./payments')({ send, bad, text, readBody, parseBody, A, users, copies, syncPeer });
+  Object.assign(routes, pay.routes);
+  dyn.push(...pay.dyn);
+}

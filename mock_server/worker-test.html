@@ -65,13 +65,40 @@ async function loadJobs() {
     };
     return b;
   };
-  $('jobs').replaceChildren(...items.filter(o => o.customerName && ['pending', 'accepted'].includes(o.status)).map(o => {
+  // Simulated mode only: pretend the customer paid.
+  const due = items.filter(o => o.customerName && o.paymentStatus === 'due').map(o => {
+    const b = document.createElement('button');
+    b.textContent = 'Mark paid (test): ' + o.service + ' ₹' + o.price;
+    b.onclick = async () => { await api('/orders/' + o.id + '/simulate-paid'); loadJobs(); };
+    return b;
+  });
+  $('jobs').replaceChildren(...due, ...items.filter(o => o.customerName && ['pending', 'accepted'].includes(o.status)).map(o => {
     const d = document.createElement('div'), p = '/orders/' + o.id;
     d.append(o.service + ' - ' + o.customerName + ' (' + o.status + ') ');
     if (o.status === 'pending') d.append(act('Accept', p + '/status', { status: 'accepted' }), act('Reject', p + '/status', { status: 'declined' }));
-    else d.append(act('Complete', p + '/status', { status: 'completed' }), act('Tracking ' + (o.trackingEnabled ? 'off' : 'on'), p + '/tracking', { enabled: !o.trackingEnabled }));
+    else d.append(act('On the way', p + '/stage', { stage: 'on_the_way' }), act('Arrived', p + '/stage', { stage: 'arrived' }),
+      act('More days', p + '/stage', { stage: 'more_days', nextVisitAt: new Date(Date.now() + 86400000).toISOString() }), act('Work completed', p + '/finish', {}), codeAndBill(p),
+      act('Tracking ' + (o.trackingEnabled ? 'off' : 'on'), p + '/tracking', { enabled: !o.trackingEnabled }));
     return d;
   }));
+}
+
+function codeAndBill(p) {
+  const b = document.createElement('button');
+  b.textContent = 'Code + bill';
+  b.onclick = async () => {
+    const post = async (path, body) => {
+      const r = await fetch(p + path, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!r.ok) log('Error: ' + (await r.json()).message);
+      return r.ok;
+    };
+    const code = prompt("Customer's 4 digit code (leave empty if already verified)");
+    if (code === null || (code && !await post('/otp', { code }))) return;
+    const labour = prompt('Working charge in rupees', '500');
+    if (labour !== null) await post('/bill', { labour: +labour, parts: [], other: 0, distanceKm: 5 });
+    loadJobs();
+  };
+  return b;
 }
 
 async function open(id, name) {
