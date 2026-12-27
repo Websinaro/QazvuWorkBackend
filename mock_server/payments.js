@@ -9,6 +9,8 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
   const BASE = env.CASHFREE_BASE || (production ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg');
   const PERCENT = Number(env.COMMISSION_PERCENT ?? 10);
   const PUBLIC = (env.PUBLIC_URL || '').replace(/\/$/, '');
+  const BUSINESS_TYPE = env.CASHFREE_BUSINESS_TYPE || 'Miscellaneous';
+  const TEST_PAYOUTS = { 'riyas@example.com': { name: 'John Doe', pan: 'ABCPV1234D', upi: 'success@upi' } };
   if (!(PERCENT >= 0 && PERCENT < 100)) throw new Error('COMMISSION_PERCENT must be 0-99');
   if (production && !live) throw new Error('Production needs Cashfree keys');
 
@@ -48,7 +50,30 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
     if (d.link_status === 'PAID' && Number(d.link_amount_paid) >= l.amount) markPaid(id);
   };
 
+  const register = async (u, { name, pan, upi, acc, ifsc }) => {
+    const phone = String(u.phone || '').replace(/\D/g, '').slice(-10);
+    const vendorId = idOf('w', u.id), useUpi = !!upi;
+    const body = { vendor_id: vendorId, status: 'ACTIVE', name, email: u.email, phone, verify_account: true,
+      dashboard_access: false, schedule_option: 1, // T+1 settlement
+      kyc_details: { account_type: 'INDIVIDUAL', business_type: BUSINESS_TYPE, pan },
+      ...(useUpi ? { upi: { vpa: upi, account_holder: name } } : { bank: { account_number: acc, account_holder: name, ifsc } }) };
+    let status = 'ACTIVE';
+    if (live) {
+      const exists = accounts.has(u.id);
+      if (exists) delete body.vendor_id;
+      status = (await cf(exists ? 'PATCH' : 'POST', exists ? `/easy-split/vendors/${vendorId}` : '/easy-split/vendors', body)).status;
+    }
+    // Only the last 4 characters are kept; PAN and bank details are not stored here.
+    const a = { vendorId, status, method: useUpi ? 'UPI' : 'Bank', last4: (useUpi ? upi : acc).slice(-4) };
+    accounts.set(u.id, a);
+    return a;
+  };
+
   const account = async workerId => {
+    const u = !production && !accounts.has(workerId) && userById(workerId);
+    if (u && TEST_PAYOUTS[u.email]) {
+      try { await register(u, TEST_PAYOUTS[u.email]); } catch { console.error('Test payout details were not accepted'); }
+    }
     const a = accounts.get(workerId);
     if (a && live && a.status !== 'ACTIVE') a.status = (await cf('GET', `/easy-split/vendors/${a.vendorId}`)).status;
     return a;
@@ -84,21 +109,8 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
       const useUpi = !!upi;
       if (useUpi ? !/^[\w.-]{2,}@[A-Za-z][\w.]+$/.test(upi) : !(/^\d{9,18}$/.test(acc) && /^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)))
         return bad(res, useUpi ? 'Enter a valid UPI ID.' : 'Check the account number and IFSC.');
-      const vendorId = idOf('w', u.id);
-      const body = { vendor_id: vendorId, status: 'ACTIVE', name, email: u.email, phone, verify_account: true,
-        dashboard_access: false, schedule_option: 1, // T+1 settlement
-        kyc_details: { account_type: 'INDIVIDUAL', pan },
-        ...(useUpi ? { upi: { vpa: upi, account_holder: name } } : { bank: { account_number: acc, account_holder: name, ifsc } }) };
       try {
-        let status = 'ACTIVE';
-        if (live) {
-          const exists = accounts.has(u.id);
-          if (exists) delete body.vendor_id;
-          status = (await cf(exists ? 'PATCH' : 'POST', exists ? `/easy-split/vendors/${vendorId}` : '/easy-split/vendors', body)).status;
-        }
-        // Only the last 4 characters are kept; PAN and bank details are not stored here.
-        const a = { vendorId, status, method: useUpi ? 'UPI' : 'Bank', last4: (useUpi ? upi : acc).slice(-4) };
-        accounts.set(u.id, a); send(res, 200, publicAccount(a));
+        send(res, 200, publicAccount(await register(u, { name, pan, upi, acc, ifsc })));
       } catch (e) { failed(res, e); }
     }),
     'POST /cashfree/webhook': async (req, res) => {
