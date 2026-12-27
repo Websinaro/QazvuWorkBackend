@@ -65,7 +65,7 @@ book(cust, riyas, 'Plumbing', 'completed', -5, 'Home - MG Road, Kochi', 450);
 book(cust, suresh, 'Carpentry', 'completed', -20, 'Home - MG Road, Kochi', 900);
 book(cust, suresh, 'Furniture repair', 'cancelled', -8, 'Home - MG Road, Kochi', 500);
 // Anil has tracking switched on, so "Track worker" can be tested.
-for (const u of [cust, worker]) u.orders.find(o => o.service === 'Electrical').trackingEnabled = true;
+for (const u of [cust, worker]) Object.assign(u.orders.find(o => o.service === 'Electrical'), { trackingEnabled: true, lat: 9.9816, lng: 76.2999 });
 // Anil's own booking, and an emergency request waiting for him.
 book(worker, riyas, 'Plumbing', 'accepted', 2, 'Infopark, Kochi', 450);
 { const id = uid(), o = { ...ord('Electrician', 'pending', 0, 'Home - MG Road, Kochi', 600), id, createdAt: new Date().toISOString(),
@@ -150,8 +150,12 @@ const routes = {
     if (!b || !b.name || !/^\S+@\S+\.\S+$/.test(b.email || '') || String(b.password || '').length < 8) return send(res, 422, { message: 'Enter a name, a valid email and a password of at least 8 characters.' });
     if (String(b.acceptedTerms) !== 'true') return send(res, 422, { message: 'Terms must be accepted.' });
     if (users.has(b.email.toLowerCase()) || [...users.values()].some(u => b.phone && u.phone === b.phone)) return send(res, 409, { message: 'exists' });
-    send(res, 201, issue(addUser({ name: b.name, email: b.email, phone: b.phone || '', role: b.role === 'professional' ? 'professional' : 'customer', password: b.password,
-      ...(b.role === 'professional' ? { trade: String(b.categories || '').replace(/[\[\]"]/g, '').split(',')[0] || 'Professional', available: true, rating: 0, jobsDone: 0, serviceRadiusKm: +b.radiusKm || null } : {}) })));
+    let radiusKm = null;
+    try { radiusKm = +JSON.parse(b.serviceArea).radiusKm || null; } catch { radiusKm = null; }
+    const user = addUser({ name: b.name, email: b.email, phone: b.phone || '', role: b.role === 'professional' ? 'professional' : 'customer', password: b.password,
+      ...(b.role === 'professional' ? { trade: String(b.categories || '').replace(/[\[\]"]/g, '').split(',')[0] || 'Professional', available: true, rating: 0, jobsDone: 0, serviceRadiusKm: radiusKm } : {}) });
+    if (user.role === 'professional') work.register(user);
+    send(res, 201, issue(user));
   },
   'POST /auth/refresh': async (req, res) => {
     const b = await parseBody(req) || {}; const r = refreshTokens.get(b.refreshToken);
@@ -180,7 +184,7 @@ const routes = {
 // ---- profile area (all require login) ----
 const A = fn => (req, res, url, p) => { const u = authed(req); return u ? fn(req, res, u, url, p) : send(res, 401, {}); };
 const pub = u => ({ id: u.id, name: u.name, email: u.email, phone: u.phone, role: u.role,
-  ...(u.role === 'professional' ? { trade: u.trade, available: u.available, rating: u.rating, jobsDone: u.jobsDone, serviceRadiusKm: u.serviceRadiusKm } : {}) });
+  ...(u.role === 'professional' ? { trade: u.trade, available: u.available, rating: u.rating, reviewCount: u.reviews?.length || 0, jobsDone: u.jobsDone, serviceRadiusKm: u.serviceRadiusKm } : {}) });
 const bad = (res, m, code = 422) => send(res, code, { message: m });
 const text = (v, max = 500) => typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : null;
 const addrBody = b => { const o = { label: text(b.label, 30), line1: text(b.line1, 200), city: text(b.city, 60), pincode: /^\d{6}$/.test(b.pincode) ? b.pincode : null };
@@ -197,7 +201,7 @@ const publicOrder = ({ peerId, fromLat, fromLng, otpTries, otpLockedUntil, ...o 
   // The worker (customerName) gets the exact spot only while the job is accepted.
   if (o.customerName && o.status !== 'accepted') { delete o.lat; delete o.lng; }
   const w = o.workerName && [...users.values()].find(u => u.id === peerId);
-  return w ? { ...o, trade: w.trade, rating: w.rating, jobsDone: w.jobsDone } : o;
+  return w ? { ...o, trade: w.trade, rating: w.rating, jobsDone: w.jobsDone, canReview: o.status === 'completed' && !o.myRating } : o;
 };
 // Only these fields are shared between the two copies of a booking.
 const SHARED = ['status', 'acceptedAt', 'completedAt', 'cancelledAt', 'cancelledBy', 'trackingEnabled',
@@ -205,10 +209,34 @@ const SHARED = ['status', 'acceptedAt', 'completedAt', 'cancelledAt', 'cancelled
 const copies = o => [...users.values()].flatMap(x => x.orders.filter(t => t.id === o.id));
 // Copies a change to the other side and tells both phones to refresh.
 const syncPeer = o => {
+  const other = copies(o).find(t => t !== o), before = other && { ...other };
   for (const x of users.values()) for (const t of x.orders) if (t.id === o.id) {
     for (const k of SHARED) if (o[k] !== undefined) t[k] = o[k];
     rt.notify(x.id, o.id);
   }
+  if (!(o.status === 'accepted' && o.trackingEnabled)) rt.forgetLocation(o.id);
+  if (before) announce(before, o);
+};
+const announce = (before, o) => {
+  const owner = isWorker => [...users.values()].find(x => x.orders.some(t => t.id === o.id && !!t.customerName === isWorker));
+  const tell = (isWorker, title) => {
+    const to = owner(isWorker);
+    if (to) notices.send(to.id, { title, body: `${o.service} booking. Tap to view.`, type: 'booking', bookingId: o.id });
+  };
+  if (o.paymentStatus === 'paid' && before.paymentStatus !== 'paid') return tell(true, 'Payment received');
+  if (o.status !== before.status) {
+    if (o.status === 'accepted') tell(false, 'Booking accepted');
+    else if (o.status === 'completed') tell(false, 'Work completed. Your bill is ready');
+    else if (o.status === 'cancelled') {
+      if (o.cancelledBy !== 'worker') tell(true, 'Booking cancelled');
+      else tell(false, before.status === 'pending' ? 'Booking rejected' : 'Booking cancelled');
+    }
+    return;
+  }
+  if (o.stage === before.stage) return;
+  const title = { on_the_way: 'Your worker is on the way', arrived: 'Your worker has arrived',
+    more_days: 'Another visit is planned', otp: 'Work finished. Your code is in the app' }[o.stage];
+  if (title) tell(false, title);
 };
 const setDefault = (u, id) => u.addresses.forEach(a => { a.isDefault = a.id === id; });
 
@@ -267,6 +295,8 @@ Object.assign(routes, {
     u.orders.push({ ...o, workerName: w.name, peerId: w.id });
     w.orders.push({ ...o, customerName: u.name, peerId: u.id });
     rt.notify(u.id, id); rt.notify(w.id, id);
+    notices.send(w.id, { title: emergency ? 'Emergency booking request' : 'New booking request',
+      body: `${w.trade} job. Tap to view.`, type: 'booking', bookingId: id });
     send(res, 201, publicOrder(u.orders.at(-1)));
   }),
   'GET /tickets': A((req, res, u) => send(res, 200, { items: u.tickets.map(({ messages, ...t }) => t).reverse() })),
@@ -280,15 +310,24 @@ Object.assign(routes, {
 });
 
 // ---- connect: bookings contacts, chat, calls ----
-const rt = require('./realtime')({ users, verify, send, A, parseBody });
+const notices = require('./push')();
+routes['POST /devices'] = A(async (req, res, u) => {
+  const b = await parseBody(req) || {};
+  notices.register(u.id, b.token) ? send(res, 200, {}) : bad(res, 'Invalid device token.');
+});
+routes['POST /devices/remove'] = A(async (req, res, u) => { notices.unregister(u.id, (await parseBody(req) || {}).token); send(res, 200, {}); });
+const rt = require('./realtime')({ users, verify, send, A, parseBody, push: notices });
 routes['GET /connections'] = rt.connections;
 routes['GET /calls/config'] = rt.callConfig;
 const workerPage = fs.readFileSync(path.join(__dirname, 'worker-test.html'));
 routes['GET /worker-test'] = (req, res) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(workerPage); };
 
+const work = require('./work')({ send, bad, readBody, parseBody, A, users, workers: WORKERS, notify: rt.notify, push: notices });
+
 // routes with an id in the path: [method, pattern, handler(req,res,user,url,[id])]
 const dyn = [
   ['GET', /^\/connections\/([\w-]+)\/messages$/, rt.history],
+  ['GET', /^\/orders\/([\w-]+)\/location$/, rt.location],
   ['PUT', /^\/addresses\/([\w-]+)$/, async (req, res, u, url, [id]) => {
     const a = u.addresses.find(x => x.id === id); if (!a) return bad(res, 'Not found', 404);
     const b = await parseBody(req) || {}, o = addrBody(b); if (!o) return bad(res, 'Fill in all address fields.');
@@ -325,12 +364,12 @@ const dyn = [
     const b = await parseBody(req) || {}, from = { on_the_way: [undefined, 'more_days'], arrived: ['on_the_way'], more_days: ['arrived', 'otp'] };
     if (o.status !== 'accepted' || !Object.hasOwn(from, b.stage) || !from[b.stage].includes(o.stage)) return bad(res, 'Invalid status change.', 409);
     const now = new Date().toISOString();
-    if (b.stage === 'on_the_way') Object.assign(o, { onTheWayAt: now });
+    if (b.stage === 'on_the_way') Object.assign(o, { onTheWayAt: now, trackingEnabled: true });
     if (b.stage === 'arrived') Object.assign(o, { arrivedAt: now, trackingEnabled: false });
     if (b.stage === 'more_days') {
       const next = Date.parse(b.nextVisitAt);
       if (!(next > Date.now())) return bad(res, 'Choose a future date for the next visit.');
-      Object.assign(o, { nextVisitAt: new Date(next).toISOString(), visitNote: text(b.note, 200) || null });
+      Object.assign(o, { nextVisitAt: new Date(next).toISOString(), visitNote: text(b.note, 200) || null, trackingEnabled: false });
     }
     if (b.stage === 'more_days') for (const t of copies(o)) delete t.completionOtp;
     o.stage = b.stage; syncPeer(o); send(res, 200, publicOrder(o));
@@ -396,17 +435,21 @@ const dyn = [
     send(res, 200, t);
   }],
 ];
+Object.assign(routes, work.routes);
+dyn.push(...work.dyn);
 
+let paymentPage;
 const handler = async (req, res) => {
   const url = new URL(req.url, 'https://x'); let h = routes[`${req.method} ${url.pathname}`], params = [];
   const wm = !h && req.method === 'GET' && /^\/workers\/([\w-]+)$/.exec(url.pathname);
   if (wm) h = () => { // public profile: no phone or email
     const w = WORKERS.find(x => x.u.id === wm[1])?.u;
-    return w ? send(res, 200, { id: w.id, name: w.name, trade: w.trade, rating: w.rating, jobsDone: w.jobsDone, available: w.available,
-      price: w.price, area: w.area, about: w.about, gallery: w.gallery }) : bad(res, 'Not found', 404);
+    return w ? send(res, 200, work.publicProfile(w)) : bad(res, 'Not found', 404);
   };
+  if (!h && /^\/(simulated-)?pay\//.test(url.pathname)) h = () => paymentPage(req, res, url.pathname);
+  if (!h && req.method === 'GET' && url.pathname.startsWith('/media/')) h = () => work.getMedia(req, res, url.pathname);
   if (!h) for (const [m, re, fn] of dyn) { const r = m === req.method && re.exec(url.pathname); if (r) { h = A(fn); params = r.slice(1); break; } }
-  console.log(req.method, url.pathname); // never logs bodies or tokens
+  console.log(req.method, url.pathname.replace(/^(\/pay\/).+/, '$1***'));
   try { h ? await h(req, res, url, params) : send(res, 404, { message: 'Not found' }); } catch { if (!res.headersSent) send(res, 500, { message: 'Server error' }); }
 };
 const server = hasCerts
@@ -420,4 +463,5 @@ server.listen(PORT, '0.0.0.0', () => console.log(`Mock API on ${hasCerts ? 'http
   const pay = require('./payments')({ send, bad, text, readBody, parseBody, A, users, copies, syncPeer });
   Object.assign(routes, pay.routes);
   dyn.push(...pay.dyn);
+  paymentPage = pay.page;
 }

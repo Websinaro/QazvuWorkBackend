@@ -9,10 +9,11 @@ const TALK = ['accepted', 'completed'];             // chat and call allowed
 const MAX_FRAME = 64 * 1024;
 const GRACE_MS = 30000;                             // to reconnect during a call
 
-module.exports = ({ users, verify, send, A, parseBody }) => {
+module.exports = ({ users, verify, send, A, parseBody, push: notices }) => {
   const chats = new Map();   // bookingId -> [{id, from, clientId, text, at}]
   const sockets = new Set();
   const calls = new Map();   // callId -> {bookingId, caller, callee, calleeId}
+  const positions = new Map();
 
   const gate = require('./call-gate')({ activeCalls: () => calls.size }); // off unless TUNE_URL is set
 
@@ -88,10 +89,17 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
     }
   };
 
+  const callNotice = (userId, bookingId, title, body) => notices.send(userId,
+    { title, body, type: 'call', bookingId, channel: 'calls', tag: `call-${bookingId}`, ttl: 35 });
+
   const endCall = (callId, from, reason) => {
     const c = calls.get(callId); if (!c) return;
     calls.delete(callId);
     clearTimeout(c.graceTimer);
+    clearTimeout(c.ringTimer);
+    if (!c.callee && from.userId !== c.calleeId) {
+      callNotice(c.calleeId, c.bookingId, 'Missed call', 'Open QazvuWork to call back.');
+    }
     const others = c.caller === from ? (c.callee ? [c.callee] : socketsOf(c.calleeId))
       : [c.caller, ...(c.callee ? [] : socketsOf(c.calleeId).filter(s => s !== from))]; // stop other devices ringing
     for (const s of others) push(s, { type: 'call', action: 'end', bookingId: c.bookingId, callId, reason });
@@ -100,6 +108,11 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
   // After (re)connecting: reattach the call this phone is still in, and close
   // calls it dropped out of and no longer knows about (app restarted).
   const resume = (ws, callId) => {
+    for (const [id, c] of calls) {
+      if (c.callee || c.calleeId !== ws.userId || !c.caller.alive) continue;
+      push(ws, { type: 'call', action: 'offer', bookingId: c.bookingId, callId: id, peerName: c.peerName, sdp: c.sdp });
+      for (const candidate of c.ice) push(ws, { type: 'call', action: 'ice', bookingId: c.bookingId, callId: id, candidate });
+    }
     for (const [id, c] of calls) {
       const side = !c.callee ? null
         : !c.caller.alive && c.caller.userId === ws.userId ? 'caller'
@@ -135,6 +148,8 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
     }
     const to = fresh ? [...socketsOf(user.id), ...socketsOf(b.peer.id)] : [ws];
     for (const s of to) push(s, { type: 'message', bookingId: b.o.id, message: view(byId(s.userId), m) });
+    if (fresh) notices.send(b.peer.id, { title: 'New message', body: `About your ${b.o.service} booking.`,
+      type: 'message', bookingId: b.o.id, channel: 'messages' });
   };
 
   const onCall = (ws, user, b, msg) => {
@@ -149,10 +164,13 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
         return reply('end', { reason: 'busy' });
       }
       const targets = socketsOf(b.peer.id);
-      if (!targets.length) return reply('end', { reason: 'unavailable' });
+      if (!targets.length && !notices.reachable(b.peer.id)) return reply('end', { reason: 'unavailable' });
       const allowed = gate.check(msg.ticket, user.id, bookingId);
       if (!allowed.ok) return reply('end', { reason: 'overloaded', retryAfter: allowed.retryAfter });
-      calls.set(callId, { bookingId, caller: ws, callee: null, calleeId: b.peer.id });
+      const ringTimer = setTimeout(() => { if (calls.get(callId)?.callee === null) endCall(callId, ws, 'unavailable'); }, 40000);
+      calls.set(callId, { bookingId, caller: ws, callee: null, calleeId: b.peer.id,
+        sdp: msg.sdp, peerName: user.name, ice: [], ringTimer });
+      callNotice(b.peer.id, bookingId, 'Incoming call', 'Tap to answer.');
       for (const s of targets) push(s, { type: 'call', action: 'offer', bookingId, callId, peerName: user.name, sdp: msg.sdp });
       return reply('ringing');
     }
@@ -162,12 +180,15 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
     if (c.caller !== ws && c.callee !== ws && !ringingCallee) return; // another device or stranger
     if (msg.action === 'answer' && ringingCallee && typeof msg.sdp === 'string') {
       c.callee = ws;
+      clearTimeout(c.ringTimer);
+      c.ice = [];
       for (const s of socketsOf(user.id)) if (s !== ws) push(s, { type: 'call', action: 'end', bookingId, callId, reason: 'answered_elsewhere' });
       push(c.caller, { type: 'call', action: 'answer', bookingId, callId, sdp: msg.sdp });
     } else if (msg.action === 'ice' && msg.candidate && typeof msg.candidate === 'object') {
       const to = c.caller === ws ? (c.callee ? [c.callee] : socketsOf(c.calleeId)) : [c.caller];
       const { candidate, sdpMid, sdpMLineIndex } = msg.candidate;
       for (const s of to) push(s, { type: 'call', action: 'ice', bookingId, callId, candidate: { candidate, sdpMid, sdpMLineIndex } });
+      if (!c.callee && c.caller === ws && c.ice.length < 40) c.ice.push({ candidate, sdpMid, sdpMLineIndex });
     } else if (['hold', 'record', 'record_ack'].includes(msg.action) && c.callee) {
       push(c.caller === ws ? c.callee : c.caller, { type: 'call', action: msg.action, bookingId, callId,
         on: msg.on === true, reason: msg.reason === 'phone' ? 'phone' : 'user' });
@@ -176,6 +197,27 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
       endCall(callId, c.caller === ws ? ws : (c.callee || ws), why);
     }
   };
+
+  const tracked = o => o.status === 'accepted' && o.trackingEnabled === true;
+  const onLocation = (ws, user, b, msg) => {
+    const { lat, lng, heading, accuracy } = msg;
+    if (!b.o.customerName || !tracked(b.o)) return;
+    if (!(Number.isFinite(lat) && Math.abs(lat) <= 90 && Number.isFinite(lng) && Math.abs(lng) <= 180)) return;
+    const now = Date.now(), last = positions.get(b.o.id);
+    if (last && now - last.time < 2000) return;
+    const position = { lat, lng,
+      heading: Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null,
+      accuracy: Number.isFinite(accuracy) && accuracy >= 0 ? Math.min(Math.round(accuracy), 5000) : null,
+      at: new Date(now).toISOString() };
+    positions.set(b.o.id, { time: now, position });
+    for (const s of socketsOf(b.peer.id)) push(s, { type: 'location', bookingId: b.o.id, ...position });
+  };
+  const location = (req, res, u, url, [id]) => {
+    const b = booking(u, id);
+    if (!b || b.o.customerName || !tracked(b.o)) return send(res, 404, { message: 'Tracking is not available.' });
+    send(res, 200, { position: positions.get(id)?.position ?? null });
+  };
+  const forgetLocation = id => positions.delete(id);
 
   const onText = (ws, raw) => {
     let msg; try { msg = JSON.parse(raw); } catch { return close(ws, 1003); }
@@ -199,6 +241,7 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
     }
     if (msg.type === 'chat') onChat(ws, user, b, msg);
     else if (msg.type === 'call') onCall(ws, user, b, msg);
+    else if (msg.type === 'location') onLocation(ws, user, b, msg);
   };
 
   const upgrade = (req, socket) => {
@@ -240,5 +283,5 @@ module.exports = ({ users, verify, send, A, parseBody }) => {
   // Booking changed: the app re-reads /orders. No details travel in the frame.
   const notify = (userId, bookingId) => { for (const s of socketsOf(userId)) push(s, { type: 'booking', bookingId }); };
 
-  return { upgrade, connections, history, callConfig, notify };
+  return { upgrade, connections, history, callConfig, notify, location, forgetLocation };
 };

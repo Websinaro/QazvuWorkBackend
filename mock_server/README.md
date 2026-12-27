@@ -18,6 +18,16 @@ Data resets on restart. Worker distances are computed from the location the app 
 Seed logins (password `Test@1234`): customer `test@example.com`, worker `worker@example.com`.
 Profile data (addresses, orders, tickets) is per user and resets on restart.
 
+## Worker details and reviews (`work.js`)
+A new worker sees the details page after sign-up: experience, work photos with
+descriptions, languages, price and about. New workers appear on the customer's
+home list and can be booked. Only the customer of a completed booking can rate
+it, once. Ratings and job counts are calculated from those bookings; a few
+seeded reviews are included. Photos are kept in memory and reset on restart.
+
+To test a review quickly, log in as `test@example.com` and rate the completed
+Plumbing or Carpentry booking.
+
 ## Connect page: chat and calls
 Seed accounts (password `Test@1234`): customer `test@example.com`; workers `worker@example.com`
 (current booking), `manu@example.com` (pending), `riyas@example.com`, `suresh@example.com` (previous).
@@ -30,3 +40,49 @@ The other side must be online to receive a call.
 **Calls across different networks** often need a TURN server. Set `TURN_URL`, `TURN_USER`,
 `TURN_PASS`. With TURN set, calls are relay-only so phones do not see each other's IP
 (`RELAY_ONLY=false` turns that off). Without TURN, peers exchange IP addresses directly.
+
+## Live tracking
+The booked worker's app sends `{type:"location",bookingId,lat,lng,heading,accuracy}`
+over `/ws`. It is relayed only to that booking's customer, only while the job is
+accepted and tracking is on. Tracking turns on with "I'm on the way" and off on
+arrival, "more days", cancel or completion. The worker can switch it off at any
+time. `GET /orders/{id}/location` returns the last position. Positions are kept in
+memory only.
+
+**Testing with one phone:** log in to the app as `test@example.com`, open
+`/worker-test` as `worker@example.com`, press "Simulate drive" on the Electrical
+job, then tap "Track worker" in the app.
+
+## Push notifications (`push.js`)
+Off until you give the server a Firebase service account:
+
+1. Firebase console: create a project and add an Android app with package name
+   `com.qazvu.qazvuwork`. Download `google-services.json` into the app's
+   `android/app/` folder.
+2. Project settings > Service accounts > Generate new private key.
+3. On the server set `FIREBASE_SERVICE_ACCOUNT` to that JSON (or its base64), or
+   `FIREBASE_SERVICE_ACCOUNT_FILE` to its path. Keep this file secret and out of git.
+
+The server prints `Push: on` when it is set. The app registers its token with
+`POST /devices` and removes it with `POST /devices/remove`. Tokens are kept in
+memory, so after a restart open the app once to register again.
+
+Sent for: new request, accepted, rejected, cancelled, on the way, arrived, another
+visit, completion code, bill, payment, review, chat message, incoming and missed
+call. No names, message text, codes or amounts are included.
+
+## Scan to pay
+The worker's payment QR holds `<server>/pay/<random token>`. The customer scans it
+in the app, which sends the token to `POST /payments/scan`. The server returns the
+checkout URL only if the code is one it issued, is unexpired and unpaid, and the
+caller is that booking's customer. A phone camera opening the same QR is redirected
+to the checkout page.
+
+`PUBLIC_URL` (or, if unset, the request's host) must be the same host and port as
+the app's `API_BASE_URL`, or the app will reject the code.
+
+**Testing:** open `/worker-test` as `worker@example.com` on a computer, finish a
+job with "Code + bill", press "Show payment QR", and scan it from the app logged in
+as `test@example.com`. Without Cashfree keys the checkout is a test page with a
+"Pay (test)" button.
+

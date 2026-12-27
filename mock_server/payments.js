@@ -55,34 +55,16 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
   };
   const publicAccount = a => a ? { status: a.status, method: a.method, last4: a.last4 } : { status: 'NONE' };
 
-  // SANDBOX ONLY: give the demo worker Riyas Cashfree's official test payout details.
-  const seedRiyas = async () => {
-    const u = users.get('riyas@example.com');
-    if (!u || production) return;
-    const vendorId = 'riyas_test_vendor'; // fixed, so restarts reuse the same vendor
-    let status = 'ACTIVE';
-    if (live) {
-      try {
-        status = (await cf('GET', `/easy-split/vendors/${vendorId}`)).status;
-      } catch {
-        status = (await cf('POST', '/easy-split/vendors', {
-          vendor_id: vendorId, status: 'ACTIVE', name: 'Riyas K', email: u.email,
-          phone: String(u.phone).replace(/\D/g, '').slice(-10), verify_account: true,
-          dashboard_access: false, schedule_option: 1,
-          upi: { vpa: 'testsuccess@gocash', account_holder: 'Riyas K' },
-          kyc_details: { account_type: 'INDIVIDUAL', business_type: env.CASHFREE_BUSINESS_TYPE || 'Miscellaneous', pan: 'ABCPV1234D' },
-        })).status;
-      }
-    }
-    accounts.set(u.id, { vendorId, status, method: 'UPI', last4: 'cash' });
-    console.log(`Riyas test payout account: ${status}`);
+  const baseOf = req => PUBLIC || `https://${req.headers.host}`;
+  const byToken = token => [...links].find(([, l]) => l.token === token);
+  const html = (res, status, body) => {
+    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font:18px system-ui;padding:24px;text-align:center">${body}`);
   };
-  seedRiyas().catch(e => console.error('Riyas test payout not set up:', e.message));
-
   const view = (id, o, isWorker) => {
     const l = links.get(id);
     return { status: o.paymentStatus, amount: o.bill.total, test: !production,
-      ...(isWorker && l ? { url: l.url, qr: l.qr, workerAmount: l.workerAmount, commission: l.commission, simulated: !live } : {}) };
+      ...(isWorker && l ? { code: l.code, url: l.url, qr: l.qr, workerAmount: l.workerAmount, commission: l.commission, simulated: !live } : {}) };
   };
 
   const routes = {
@@ -105,17 +87,17 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
       const vendorId = idOf('w', u.id);
       const body = { vendor_id: vendorId, status: 'ACTIVE', name, email: u.email, phone, verify_account: true,
         dashboard_access: false, schedule_option: 1, // T+1 settlement
-        kyc_details: { account_type: 'INDIVIDUAL', business_type: env.CASHFREE_BUSINESS_TYPE || 'Miscellaneous', pan },
+        kyc_details: { account_type: 'INDIVIDUAL', pan },
         ...(useUpi ? { upi: { vpa: upi, account_holder: name } } : { bank: { account_number: acc, account_holder: name, ifsc } }) };
       try {
         let status = 'ACTIVE';
         if (live) {
           const exists = accounts.has(u.id);
           if (exists) delete body.vendor_id;
-          status = (await cf(exists ? 'PATCH' : 'POST', exists ? `/easy-split/vendors/${accounts.get(u.id).vendorId}` : '/easy-split/vendors', body)).status;
+          status = (await cf(exists ? 'PATCH' : 'POST', exists ? `/easy-split/vendors/${vendorId}` : '/easy-split/vendors', body)).status;
         }
         // Only the last 4 characters are kept; PAN and bank details are not stored here.
-        const a = { vendorId: accounts.get(u.id)?.vendorId || vendorId, status, method: useUpi ? 'UPI' : 'Bank', last4: (useUpi ? upi : acc).slice(-4) };
+        const a = { vendorId, status, method: useUpi ? 'UPI' : 'Bank', last4: (useUpi ? upi : acc).slice(-4) };
         accounts.set(u.id, a); send(res, 200, publicAccount(a));
       } catch (e) { failed(res, e); }
     }),
@@ -128,7 +110,35 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
       const found = [...links].find(([, l]) => l.linkId === linkId);
       try { if (found) await refresh(found[0]); send(res, 200, {}); } catch (e) { failed(res, e); } // non-200 makes Cashfree retry
     },
+    'POST /payments/scan': A(async (req, res, u) => {
+      const b = await parseBody(req) || {};
+      const [id, l] = byToken(String(b.token || '')) || [];
+      const o = l && u.orders.find(x => x.id === id && !x.customerName);
+      if (!o) return bad(res, 'This payment code is not for one of your bookings.', 404);
+      try { if (o.paymentStatus !== 'paid') await refresh(id); } catch {}
+      if (o.paymentStatus === 'paid') return bad(res, 'This booking is already paid.', 409);
+      if (l.expires <= Date.now()) return bad(res, 'This code has expired. Ask the worker to refresh it.', 410);
+      send(res, 200, { orderId: id, service: o.service, workerName: o.workerName, amount: o.bill.total,
+        url: l.url, test: !production, simulated: !live });
+    }),
     'GET /paid': (req, res) => { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<meta name="viewport" content="width=device-width"><h2>Thank you. Check the QazvuWork app for the payment status.</h2>'); },
+  };
+
+  const page = (req, res, pathname) => {
+    let m = /^\/pay\/([\w-]{24})$/.exec(pathname);
+    if (m && req.method === 'GET') {
+      const [, l] = byToken(m[1]) || [];
+      if (!l || l.expires <= Date.now()) return html(res, 404, '<h2>This payment code is not valid.</h2>');
+      res.writeHead(302, { Location: l.url, 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+    m = !live && /^\/simulated-pay\/(\w+)$/.exec(pathname);
+    const found = m && [...links].find(([, l]) => l.linkId === m[1]);
+    if (!found) return html(res, 404, '<h2>Not found</h2>');
+    const [id, l] = found;
+    if (req.method === 'POST') markPaid(id);
+    html(res, 200, bookingCopy(id)?.paymentStatus === 'paid' ? '<h2>Test payment done</h2>'
+      : `<h2>TEST MODE</h2><p>No real money moves.</p><h1>&#8377;${Number(l.amount)}</h1><form method="post"><button style="font:inherit;padding:14px 28px">Pay (test)</button></form>`);
   };
 
   const own = (u, id) => u.orders.find(x => x.id === id);
@@ -159,7 +169,8 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
         const paise = o.bill.total * 100, fee = Math.round(paise * PERCENT / 100);
         const amount = o.bill.total, commission = fee / 100, workerAmount = (paise - fee) / 100;
         const attempt = (old?.attempt || 0) + 1, linkId = `${idOf('b', id)}_${attempt}`, expires = Date.now() + 86400000;
-        let link = { link_url: `${PUBLIC || 'http://localhost'}/simulated-pay/${linkId}`, link_qrcode: null };
+        const base = baseOf(req), token = crypto.randomBytes(18).toString('base64url');
+        let link = { link_url: `${base}/simulated-pay/${linkId}`, link_qrcode: null };
         if (live) link = await cf('POST', '/links', {
           link_id: linkId, link_amount: amount, link_currency: 'INR', link_purpose: `QazvuWork ${o.service}`,
           link_partial_payments: false, link_expiry_time: new Date(expires).toISOString(),
@@ -169,7 +180,7 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
           // The worker's share. What is left is QazvuWork's commission; gateway fees come out of it.
           order_splits: [{ vendor_id: a.vendorId, amount: workerAmount }],
         });
-        links.set(id, { linkId, url: link.link_url, qr: link.link_qrcode, amount, commission, workerAmount, expires, attempt, status: 'ACTIVE' });
+        links.set(id, { token, code: `${base}/pay/${token}`, linkId, url: link.link_url, qr: link.link_qrcode, amount, commission, workerAmount, expires, attempt, status: 'ACTIVE' });
         send(res, 200, view(id, o, true));
       } catch (e) { failed(res, e); } finally { pending.delete(id); }
     }],
@@ -188,5 +199,5 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
     }]);
 
   console.log(live ? `Cashfree ${production ? 'PRODUCTION' : 'sandbox'}, commission ${PERCENT}%` : `Payments SIMULATED, commission ${PERCENT}%`);
-  return { routes, dyn };
+  return { routes, dyn, page };
 };

@@ -11,6 +11,8 @@ input,button{font:inherit;padding:8px;margin:3px 0}
 <div><input id="email" value="worker@example.com"> <input id="pass" type="password" value="Test@1234"> <button id="login">Log in</button></div>
 <div id="list"></div>
 <div id="jobs"></div>
+<div id="qr" style="margin:12px 0"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <div id="log"></div>
 <div><input id="text" placeholder="Message"> <button id="sendBtn">Send</button></div>
 <div><button id="hold">Hold / resume</button></div>
@@ -72,15 +74,55 @@ async function loadJobs() {
     b.onclick = async () => { await api('/orders/' + o.id + '/simulate-paid'); loadJobs(); };
     return b;
   });
-  $('jobs').replaceChildren(...due, ...items.filter(o => o.customerName && ['pending', 'accepted'].includes(o.status)).map(o => {
+  const codes = items.filter(o => o.customerName && o.paymentStatus === 'due').map(o => {
+    const b = document.createElement('button');
+    b.textContent = 'Show payment QR: ' + o.service;
+    b.onclick = () => showCode(o.id);
+    return b;
+  });
+  $('jobs').replaceChildren(...due, ...codes, ...items.filter(o => o.customerName && ['pending', 'accepted'].includes(o.status)).map(o => {
     const d = document.createElement('div'), p = '/orders/' + o.id;
     d.append(o.service + ' - ' + o.customerName + ' (' + o.status + ') ');
     if (o.status === 'pending') d.append(act('Accept', p + '/status', { status: 'accepted' }), act('Reject', p + '/status', { status: 'declined' }));
     else d.append(act('On the way', p + '/stage', { stage: 'on_the_way' }), act('Arrived', p + '/stage', { stage: 'arrived' }),
       act('More days', p + '/stage', { stage: 'more_days', nextVisitAt: new Date(Date.now() + 86400000).toISOString() }), act('Work completed', p + '/finish', {}), codeAndBill(p),
-      act('Tracking ' + (o.trackingEnabled ? 'off' : 'on'), p + '/tracking', { enabled: !o.trackingEnabled }));
+      act('Tracking ' + (o.trackingEnabled ? 'off' : 'on'), p + '/tracking', { enabled: !o.trackingEnabled }), drive(o));
     return d;
   }));
+}
+
+let driving = null;
+function drive(o) {
+  const b = document.createElement('button');
+  b.textContent = 'Simulate drive';
+  b.onclick = () => {
+    if (!ws || ws.readyState !== 1) return log('Not connected');
+    const to = { lat: o.lat ?? 9.9816, lng: o.lng ?? 76.2999 }, steps = 40;
+    let i = 0;
+    clearInterval(driving);
+    driving = setInterval(() => {
+      const left = 1 - ++i / steps;
+      tx({ type: 'location', bookingId: o.id, lat: to.lat + 0.02 * left, lng: to.lng - 0.02 * left, heading: 135, accuracy: 8 });
+      if (i >= steps) { clearInterval(driving); log('Simulated drive finished'); }
+    }, 3000);
+    log('Simulating a drive. Tracking must be on.');
+  };
+  return b;
+}
+
+async function showCode(id) {
+  const post = (path, body) => fetch(path, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let r = await post('/orders/' + id + '/payment', {});
+  if (r.status === 428) {
+    await post('/payout-account', { name: 'Test Worker', pan: 'ABCDE1234F', upi: 'test@upi' });
+    r = await post('/orders/' + id + '/payment', {});
+  }
+  const p = await r.json();
+  if (!r.ok || !p.code) return log('Error: ' + (p.message || 'No code'));
+  $('qr').replaceChildren();
+  if (!window.QRCode) return log('QR library did not load. Code: ' + p.code);
+  new QRCode($('qr'), { text: p.code, width: 260, height: 260 });
+  log('Scan this in the app: Booking > Scan to pay');
 }
 
 function codeAndBill(p) {
