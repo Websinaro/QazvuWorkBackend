@@ -10,7 +10,7 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
   const PERCENT = Number(env.COMMISSION_PERCENT ?? 10);
   const PUBLIC = (env.PUBLIC_URL || '').replace(/\/$/, '');
   const BUSINESS_TYPE = env.CASHFREE_BUSINESS_TYPE || 'Miscellaneous';
-  const TEST_PAYOUTS = { 'riyas@example.com': { name: 'John Doe', pan: 'ABCPV1234D', upi: 'success@upi' } };
+  const TEST_VENDORS = { 'riyas@example.com': env.CASHFREE_TEST_VENDOR_ID || 'riyas_test_vendor' };
   if (!(PERCENT >= 0 && PERCENT < 100)) throw new Error('COMMISSION_PERCENT must be 0-99');
   if (production && !live) throw new Error('Production needs Cashfree keys');
 
@@ -50,9 +50,23 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
     if (d.link_status === 'PAID' && Number(d.link_amount_paid) >= l.amount) markPaid(id);
   };
 
+  const useTestVendor = async workerId => {
+    const u = !production && !accounts.has(workerId) && userById(workerId);
+    const vendorId = u && TEST_VENDORS[u.email];
+    if (!vendorId) return;
+    try {
+      const d = live ? await cf('GET', `/easy-split/vendors/${vendorId}`) : { status: 'ACTIVE' };
+      const vpa = d.upi?.vpa || (Array.isArray(d.upi) ? d.upi[0]?.vpa : null);
+      const number = d.bank?.account_number || (Array.isArray(d.bank) ? d.bank[0]?.account_number : null);
+      accounts.set(workerId, { vendorId, status: d.status, method: number && !vpa ? 'Bank' : 'UPI',
+        last4: String(vpa || number || 'test').slice(-4) });
+    } catch { console.error('Test vendor was not found at Cashfree:', vendorId); }
+  };
+
   const register = async (u, { name, pan, upi, acc, ifsc }) => {
+    await useTestVendor(u.id);
     const phone = String(u.phone || '').replace(/\D/g, '').slice(-10);
-    const vendorId = idOf('w', u.id), useUpi = !!upi;
+    const vendorId = accounts.get(u.id)?.vendorId || idOf('w', u.id), useUpi = !!upi;
     const body = { vendor_id: vendorId, status: 'ACTIVE', name, email: u.email, phone, verify_account: true,
       dashboard_access: false, schedule_option: 1, // T+1 settlement
       kyc_details: { account_type: 'INDIVIDUAL', business_type: BUSINESS_TYPE, pan },
@@ -70,10 +84,7 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
   };
 
   const account = async workerId => {
-    const u = !production && !accounts.has(workerId) && userById(workerId);
-    if (u && TEST_PAYOUTS[u.email]) {
-      try { await register(u, TEST_PAYOUTS[u.email]); } catch { console.error('Test payout details were not accepted'); }
-    }
+    await useTestVendor(workerId);
     const a = accounts.get(workerId);
     if (a && live && a.status !== 'ACTIVE') a.status = (await cf('GET', `/easy-split/vendors/${a.vendorId}`)).status;
     return a;
