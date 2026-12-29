@@ -48,7 +48,13 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
     if (d.link_status === 'PAID' && Number(d.link_amount_paid) >= l.amount) markPaid(id);
   };
 
+  // Test mode only: seeded workers that already have a Cashfree sandbox vendor.
+  const TEST_VENDORS = { 'riyas@example.com': 'riyas_test_vendor' };
   const account = async workerId => {
+    const testVendor = !production && TEST_VENDORS[userById(workerId)?.email];
+    if (testVendor && !accounts.has(workerId))
+      // With sandbox keys the real status is read from Cashfree below.
+      accounts.set(workerId, { vendorId: testVendor, status: live ? 'UNKNOWN' : 'ACTIVE', method: 'Test vendor', last4: testVendor.slice(-4) });
     const a = accounts.get(workerId);
     if (a && live && a.status !== 'ACTIVE') a.status = (await cf('GET', `/easy-split/vendors/${a.vendorId}`)).status;
     return a;
@@ -78,7 +84,7 @@ module.exports = ({ send, bad, text, readBody, parseBody, A, users, copies, sync
       const useUpi = !!upi;
       if (useUpi ? !/^[\w.-]{2,}@[A-Za-z][\w.]+$/.test(upi) : !(/^\d{9,18}$/.test(acc) && /^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)))
         return bad(res, useUpi ? 'Enter a valid UPI ID.' : 'Check the account number and IFSC.');
-      const vendorId = idOf('w', u.id);
+      const vendorId = accounts.get(u.id)?.vendorId || idOf('w', u.id);
       const body = { vendor_id: vendorId, status: 'ACTIVE', name, email: u.email, phone, verify_account: true,
         dashboard_access: false, schedule_option: 1, // T+1 settlement
         kyc_details: { account_type: 'INDIVIDUAL', pan },
